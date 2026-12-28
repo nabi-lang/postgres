@@ -301,9 +301,8 @@ pub(pkg) fn no_rows(sql: str) -> PostgresError {
     PostgresError::new(ErrorKind::Range, "the query gave no rows; use `query_opt` when there may be none").with_sql(sql)
 }
 
-/// A new link, logged in. It comes in a list, as everywhere: up to Nabi
-/// 0.2.16 a throwing future that gives a socket itself cannot be passed
-/// on ("`r` holds a `Poll<Link>` that is never closed", in core).
+/// A new link, logged in. It comes in a list, as everywhere: its owners
+/// share it.
 pub(pkg) async fn open_link(c: Config) throws (PostgresError) -> Shared {
     try c.check();
     let l: Shared = [Link::new(Socket::Closed, c.max_message)];

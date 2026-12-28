@@ -122,11 +122,7 @@ column `body` (2): expected str, found null; read it as `str | none`
 - TCP only, no Unix sockets. No Kerberos, client certificates or
   replication.
 - An array's lower bounds are not kept.
-- Up to Nabi 0.2.16 the order of `deps` in `nabi.nabion` matters: list
-  `postgres` before `log` and packages that use it (`trace`, `router`).
-  Otherwise the build fails with ``cannot find type `::log::JsonSink` ``.
-- It runs on wasm32-wasip2 too. There a TLS handshake that times out
-  leaves its socket open.
+- It runs on wasm32-wasip2 too.
 
 ## Docs
 

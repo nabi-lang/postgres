@@ -5,7 +5,6 @@
 use pkg::codec::{Wire, u16_at, u32_at};
 use pkg::error::{kind_of, misuse, protocol};
 use pkg::{Config, ErrorKind, PostgresError, Tls};
-use core::channel::SendError;
 use core::future::TryAsyncFuture;
 use core::io::{IoError, IoErrorKind};
 use core::task::TimeoutError;
@@ -71,9 +70,6 @@ const MAX_SETTINGS: usize = 200;
 const MAX_NOTES: usize = 10000;
 
 pub(pkg) enum Socket {
-    /// Not ours yet: a second handle on the socket whose TLS handshake is
-    /// under way.
-    Opening(TcpStream),
     Tcp(TcpStream),
     Tls(tls::Client),
     Closed,
@@ -155,45 +151,22 @@ pub(pkg) async fn dial(l: Shared, c: Config) throws (PostgresError) {
         throw PostgresError { kind: ErrorKind::Io, msg: f"cannot connect to {target}: {e.message()}", fatal: true };
     };
     _ = try? s.set_nodelay(true);
-    if c.tls == Tls::Plaintext {
-        l[0].sock = Socket::Tcp(s);
-        return;
-    }
-    // Up to Nabi 0.2.16 a handshake that is given up leaves its socket open
-    // for good. So it runs in a task of its own, which always ends: `kill`
-    // shuts the socket down through this second handle.
-    // WASI cannot make one: there the socket is left.
-    if let g: TcpStream = try? s.try_clone() { l[0].sock = Socket::Opening(g); }
-    let (tx, rx) = channel::<tls::Client | PostgresError>();
-    _ = task::spawn(async {
-        let r: tls::Client | PostgresError = try await secure(s, c, target) catch e: PostgresError { e };
-        try tx.send(r) catch SendError::Closed(x) {
-            if let left: tls::Client = x { _ = try? left.close(); }
-        };
-        0
-    });
-    let r = await rx.recv_async() ?? gone();
-    if let Socket::Opening(g) = l[0].sock { _ = try? g.close(); }
+    // `l` holds it while the server is asked: `kill` closes it when that
+    // fails or is given up. The handshake closes it by itself.
+    l[0].sock = Socket::Tcp(s);
+    if c.tls == Tls::Plaintext { return; }
+    let cfg = try await agreed(l, c, target);
+    let sock = l[0].sock;
     l[0].sock = Socket::Closed;
-    match r {
-        t: tls::Client => { l[0].sock = Socket::Tls(t); },
-        e: PostgresError => throw e,
-    }
-}
-
-/// Ask for TLS on `s` and shake hands. Closes `s` when that fails.
-async fn secure(s: TcpStream, c: Config, target: str) throws (PostgresError) -> tls::Client {
-    let cfg = try await agreed(s, c, target) catch e: PostgresError {
-        _ = try? s.close();
-        throw e;
-    };
-    try await tls::Client::with_config_async(s, c.host, cfg) catch e: tls::TlsError {
+    let Socket::Tcp(s) = sock else { throw gone(); };
+    l[0].sock = Socket::Tls(try await tls::Client::with_config_async(s, host, cfg) catch e: tls::TlsError {
         throw PostgresError { kind: ErrorKind::Tls, msg: f"no secure connection to {target}: {e.message()}", fatal: true };
-    }
+    });
 }
 
 /// Whether the server will speak TLS, and with what settings we do.
-async fn agreed(s: TcpStream, c: Config, target: str) throws (PostgresError) -> tls::ClientConfig {
+async fn agreed(l: Shared, c: Config, target: str) throws (PostgresError) -> tls::ClientConfig {
+    let Socket::Tcp(s) = l[0].sock else { throw gone(); };
     // SSLRequest; the server answers with one byte.
     let answer = try {
         await s.write_all_async([0u8, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
@@ -409,7 +382,7 @@ pub(pkg) async fn stirred(l: Shared) -> bool {
 pub(pkg) fn kill(l: Shared) {
     if l.is_empty() { return; }
     match l[0].sock {
-        Socket::Tcp(s) | Socket::Opening(s) => {
+        Socket::Tcp(s) => {
             _ = try? s.shutdown(Shutdown::Both);
             _ = try? s.close();
         },
