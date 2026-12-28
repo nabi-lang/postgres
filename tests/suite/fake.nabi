@@ -1,0 +1,163 @@
+//! A server that says what we want, to a client that must not trust it.
+
+use pkg::{Config, Connection, ErrorKind, PostgresError, Tls, Value};
+use core::future::TryAsyncFuture;
+use std::net::{TcpListener, tcp_listen};
+
+fn msg(tag: u8, body: List<u8>) -> List<u8> {
+    let o: List<u8> = [tag];
+    o.extend((body.len() as u32 + 4).to_be_bytes());
+    o.extend(body);
+    o
+}
+
+fn text(s: str) -> List<u8> { s.as_bytes().to_list() }
+
+fn auth_ok() -> List<u8> { msg(b'R', [0u8, 0, 0, 0]) }
+fn ready(st: u8 = b'I') -> List<u8> { msg(b'Z', [st]) }
+fn hello() -> List<u8> { auth_ok() + msg(b'S', text("server_version\0fake\0")) + msg(b'K', [0u8, 0, 0, 1, 0, 0, 0, 2]) + ready() }
+
+/// After each read of the client's, send the next of `script`; then
+/// close.
+async fn play(l: TcpListener, script: List<List<u8>>) -> i32 {
+    let (s, _) = try! await l.accept_async();
+    try! l.close();
+    let buf = List::filled(65536, 0u8);
+    for part in script {
+        if (try await s.read_async(buf) catch _ { 0usize }) == 0 { break; }
+        _ = try? await s.write_all_async(part);
+    }
+    try! s.close();
+    0
+}
+
+/// What `f` throws, on a connection to a server that plays `script`.
+fn against(script: List<List<u8>>, f: fn(Connection) -> TryAsyncFuture<(), PostgresError>, given: Config | none = none) -> PostgresError {
+    task::block_on(async {
+        let l = try! tcp_listen("127.0.0.1:0");
+        let c = given ?? Config { user: "u", tls: Tls::Plaintext };
+        c.host = "127.0.0.1";
+        c.port = (try! l.local_addr()).port();
+        let t = task::spawn(play(l, script));
+        let e = try {
+            let db = await Connection::connect_with(c);
+            await f(db);
+            PostgresError::new(ErrorKind::Misuse, "nothing went wrong")
+        } catch e: PostgresError { e };
+        _ = await t;
+        e
+    })
+}
+
+async fn nothing(_db: Connection) throws (PostgresError) {}
+async fn ask(db: Connection) throws (PostgresError) { _ = try await db.query("SELECT 1"); }
+
+const FINE: str = "nothing went wrong";
+
+fn row_desc(oid: u32) -> List<u8> {
+    let b = [0u8, 1] + text("a\0") + [0u8, 0, 0, 0, 0, 0];
+    b.extend(oid.to_be_bytes());
+    b.extend([0u8, 4, 255, 255, 255, 255, 0, 0]);
+    msg(b'T', b)
+}
+
+fn parsed(oid: u32 = 23) -> List<u8> { msg(b'1', []) + msg(b't', [0u8, 0]) + row_desc(oid) }
+
+#[test]
+fn a_good_server() {
+    let row = msg(b'2', []) + msg(b'D', [0u8, 1, 0, 0, 0, 4, 0, 0, 0, 7]) + msg(b'C', text("SELECT 1\0")) + ready();
+    let e = against([hello(), parsed(), row], async |db: Connection| {
+        assert(db.setting("server_version") == "fake");
+        assert(try await db.query_value("SELECT 7") == Value::Integer(7));
+    });
+    assert_eq(e.message(), FINE);
+}
+
+#[test]
+fn bad_logins() {
+    let kinds = [
+        ("impossible length", [b'R', 0, 0, 0, 3]),
+        ("at most 65536", [b'R', 0x7f, 0xff, 0xff, 0xff]),
+        ("shorter than it says", msg(b'R', [0u8, 0])),
+        ("ready before the login", ready()),
+        ("challenge nobody asked for", msg(b'R', [0u8, 0, 0, 11])),
+        ("answer nobody asked for", msg(b'R', [0u8, 0, 0, 12])),
+        ("while logging in", msg(b'D', [0u8, 0])),
+        ("without an end", msg(b'S', text("abc"))),
+        ("not UTF-8", msg(b'S', [0xffu8, 0, 0])),
+        ("malformed ready", auth_ok() + msg(b'Z', text("X"))),
+        ("closed the connection", []),
+        ("closed the connection", [b'R', 0]),
+        ("MD5", msg(b'R', [0u8, 0, 0, 5, 1, 2, 3, 4])),
+        ("the password itself", msg(b'R', [0u8, 0, 0, 3])),
+        ("a kind of login", msg(b'R', [0u8, 0, 0, 7])),
+        ("password and none is given", msg(b'R', [0u8, 0, 0, 10] + text("SCRAM-SHA-256\0\0"))),
+    ];
+    for (want, b) in kinds {
+        let e = against([b], nothing);
+        assert(e.message().contains(want), f"{want}: {e}");
+    }
+}
+
+#[test]
+fn the_password_stays_here() {
+    let c = Config { user: "u", password: "hush", tls: Tls::Plaintext, allow_password_in_clear: true };
+    // Not without TLS, even when allowed.
+    let e = against([msg(b'R', [0u8, 0, 0, 3])], nothing, c);
+    assert(e.kind() == ErrorKind::Auth && !f"{e:?}".contains("hush"));
+    // A server that offers no SCRAM, and one that skips its end.
+    let e = against([msg(b'R', [0u8, 0, 0, 10] + text("OTHER\0\0"))], nothing, c);
+    assert(e.message().contains("no login this package has"), f"{e}");
+    let e = against([msg(b'R', [0u8, 0, 0, 10] + text("SCRAM-SHA-256\0\0")), hello()], nothing, c);
+    assert(e.message().contains("before it finished"), f"{e}");
+}
+
+#[test]
+fn no_quiet_fallback_from_tls() {
+    let c = Config { user: "u", password: "hush" };
+    let e = against([text("N")], nothing, c);
+    assert(e.kind() == ErrorKind::Tls && e.message().contains("sslmode=disable"), f"{e}");
+    let e = against([text("E")], nothing, c);
+    assert(e.kind() == ErrorKind::Protocol, f"{e}");
+    // Plain bytes slipped in behind the yes are not taken for the server's.
+    let e = against([text("S") + hello()], nothing, c);
+    assert(e.kind() == ErrorKind::Tls || e.kind() == ErrorKind::Io, f"{e}");
+}
+
+#[test]
+fn bad_answers() {
+    let r = |b: List<u8>| [hello(), parsed(), msg(b'2', []) + b];
+    let kinds = [
+        ("another number of columns", r(msg(b'D', [0u8, 2, 0, 0, 0, 0, 0, 0, 0, 0]))),
+        ("longer than its columns", r(msg(b'D', [0u8, 1, 0, 0, 0, 4, 0, 0, 0, 1, 9]))),
+        ("shorter than it says", r(msg(b'D', [0u8, 1, 0, 0, 0, 9, 1]))),
+        ("a malformed integer", r(msg(b'D', [0u8, 1, 0, 0, 0, 1, 1]))),
+        ("Config.max_message", r([b'D', 0x7f, 0, 0, 0])),
+        ("message 63 as a result", r(msg(b'?', []))),
+        ("closed the connection", r([b'D', 0, 0])),
+        ("while preparing", [hello(), msg(b'Z', text("I"))]),
+        ("shorter than it says", [hello(), msg(b'1', []) + msg(b't', [0u8, 9])]),
+        ("without an end", [hello(), msg(b'1', []) + msg(b'T', [0xffu8, 0xff])]),
+    ];
+    for (want, script) in kinds {
+        let e = against(script, async |db: Connection| {
+            try await ask(db) catch e: PostgresError {
+                // Nothing more can be said on such a connection.
+                assert(!db.is_open(), f"{e}");
+                throw e;
+            };
+        });
+        assert(e.message().contains(want), f"{want}: {e}");
+    }
+}
+
+#[test]
+fn errors_in_parts() {
+    let e = against([hello(), msg(b'E', text("SERROR\0VERROR\0C23505\0Mdup\0DKey (email)=(ada@x) already exists.\0nusers_email\0\0")), ready()], ask);
+    assert(e.kind() == ErrorKind::Constraint && e.is_unique_violation() && e.constraint() == "users_email" && e.detail().contains("ada@x"));
+    assert_eq(f"{e}", "dup (SQLSTATE 23505)");
+    assert(!f"{e:?}".contains("ada@x"));
+    // A fatal one ends the connection.
+    let e = against([hello(), msg(b'E', text("VFATAL\0C57P01\0Mgoing\0\0"))], ask);
+    assert(e.kind() == ErrorKind::Io, f"{e:?}");
+}

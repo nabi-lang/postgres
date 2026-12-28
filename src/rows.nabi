@@ -1,0 +1,119 @@
+//! `Rows`: a large result, read a part at a time.
+
+use pkg::connection::limited;
+use pkg::error::protocol;
+use pkg::session::{bound, done, row_of, sync};
+use pkg::wire::{Phase, Prepared, Shared, begin, closed, flush, kill, next, put_msg, put_str, put_u32, send_now, server_error};
+use pkg::{Config, Connection, Param, PostgresError, Row};
+
+/// The rows of `Connection::stream`. Dropping it early frees the
+/// connection for the next statement.
+///
+/// ```nabi norun
+/// async fn first(db: postgres::Connection) throws {
+///     let rows = try await db.stream("SELECT * FROM generate_series(1, 1000000) AS n");
+///     while let r = try await rows.next() {
+///         if try r.get::<i64>("n") == 10 { break; }
+///     }
+/// }
+/// ```
+pub struct Rows {
+    l: Shared;
+    live: Atomic<bool>;
+    cfg: Config;
+    sql: str;
+    p: Prepared;
+    names: List<str>;
+    batch: u32;
+    held: Deque<Row>;
+    more: Atomic<bool>;
+}
+
+impl Drop for Rows {
+    fn drop(ref self) {
+        if !self.more.load() || !self.live.load() || self.l.is_empty() || self.l[0].phase != Phase::Rows { return; }
+        // The server waits for us: Sync ends the result, its answer is owed.
+        if send_now(self.l, [b'S', 0, 0, 0, 4]) {
+            self.l[0].owed += 1;
+            self.l[0].half = false;
+            self.l[0].phase = Phase::Idle;
+        } else {
+            kill(self.l);
+        }
+    }
+}
+
+impl Rows {
+    pub(pkg) async fn open(db: Connection, sql: str, ps: List<Param>, batch: u32) throws (PostgresError) -> Rows {
+        let l = db.l;
+        try await begin(l);
+        let p = try await bound(l, sql, ps, db.cfg.statement_cache, true);
+        let r = Rows {
+            l: l,
+            live: db.live,
+            cfg: db.cfg,
+            sql: sql,
+            p: p,
+            names: p.cols.iter().map(|c| c.0).collect::<List<str>>(),
+            batch: batch,
+            held: Deque::new(),
+            more: Atomic::new(true),
+        };
+        try await r.fetch();
+        r
+    }
+
+    /// Ask for the next batch and take it in.
+    async fn fetch(self) throws (PostgresError) {
+        let l = self.l;
+        l[0].phase = Phase::Busy;
+        try put_msg(l[0].out, b'E', |o| { put_str(o, ""); put_u32(o, self.batch); });
+        try put_msg(l[0].out, b'H', |_| {});
+        l[0].half = true;
+        try await flush(l);
+        loop {
+            let m = try await next(l);
+            match m.tag {
+                b'2' => {},
+                b'D' => self.held.push_back(try row_of(self.p, self.names, m.body)),
+                b's' => {
+                    l[0].phase = Phase::Rows;
+                    return;
+                },
+                b'C' | b'I' => {
+                    if m.tag == b'C' { _ = try done(l, m); }
+                    self.more.store(false);
+                    try await sync(l);
+                    return;
+                },
+                b'E' => {
+                    let e = try server_error(m.body, self.sql);
+                    self.more.store(false);
+                    if !e.fatal { try await sync(l); }
+                    throw e;
+                },
+                t => throw protocol(f"message {t} in a result"),
+            }
+        }
+    }
+
+    /// The column names, in order.
+    pub fn columns(self) -> List<str> { self.names }
+
+    /// The next row, or `none` at the end.
+    pub async fn next(self) throws (PostgresError) -> Row | none {
+        while self.held.is_empty() && self.more.load() {
+            if !self.live.load() || self.l.is_empty() { throw closed(); }
+            if self.l[0].phase != Phase::Rows { throw pkg::error::misuse("reading these rows was abandoned half way: connect again"); }
+            try await limited(self.l, self.cfg, self.fetch());
+        }
+        self.held.pop_front()
+    }
+
+    /// Every row left.
+    pub async fn collect_all(self) throws (PostgresError) -> List<Row> {
+        let out: List<Row> = List::new();
+        while let r: Row = try await self.next() { out.push(r); }
+        out
+    }
+}

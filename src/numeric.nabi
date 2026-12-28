@@ -1,0 +1,207 @@
+//! `Numeric`: PostgreSQL's exact decimal numbers.
+
+use pkg::{ErrorKind, PostgresError};
+
+/// Digits after the point, and before it, that `numeric` can hold.
+const MAX_SCALE: usize = 16383;
+const MAX_WHOLE: usize = 131072;
+
+/// An exact decimal number, or NaN or an infinity, as a `numeric` column
+/// holds it. It keeps the digits after the point it was written with:
+/// `1.50` prints as `1.50` and equals `1.5`.
+///
+/// ```nabi
+/// use postgres::Numeric;
+/// let price = try! Numeric::parse("19.90");
+/// assert(price.to_str() == "19.90" && price.unscaled() == 1990 && price.scale() == 2);
+/// assert(price == try! Numeric::parse("19.9"));
+/// assert(Numeric::new(-5, 3).to_str() == "-0.005");
+/// ```
+#[derive(Clone)]
+pub struct Numeric {
+    form: Form;
+    n: int;
+    scale: usize;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form { Finite, NaN, Infinity, NegInfinity }
+
+impl Numeric {
+    /// `unscaled` / 10^`scale`.
+    pub fn new(unscaled: int, scale: usize) -> Numeric { Numeric { form: Form::Finite, n: unscaled, scale: scale } }
+
+    pub const fn nan() -> Numeric { Numeric { form: Form::NaN, n: 0, scale: 0 } }
+    pub const fn infinity() -> Numeric { Numeric { form: Form::Infinity, n: 0, scale: 0 } }
+    pub const fn neg_infinity() -> Numeric { Numeric { form: Form::NegInfinity, n: 0, scale: 0 } }
+
+    /// Read `-12.50`, `1e-3`, `NaN`, `Infinity`.
+    ///
+    /// ```nabi
+    /// assert((try? postgres::Numeric::parse("1,5")) is none);
+    /// ```
+    pub fn parse(s: str) throws (PostgresError) -> Numeric {
+        match s.to_lowercase() {
+            "nan" => return Numeric::nan(),
+            "inf" | "infinity" | "+inf" | "+infinity" => return Numeric::infinity(),
+            "-inf" | "-infinity" => return Numeric::neg_infinity(),
+            _ => {},
+        }
+        read(s) ?? { throw PostgresError::new(ErrorKind::Mismatch, "the text is not a number: write digits with at most one `.`, like `-12.50`"); }
+    }
+
+    /// The digits without the point: 1990 for 19.90. 0 when not finite.
+    pub fn unscaled(self) -> int { self.n }
+
+    /// The number of digits after the point.
+    pub fn scale(self) -> usize { self.scale }
+
+    /// `false` for NaN and the infinities.
+    pub fn is_finite(self) -> bool { self.form == Form::Finite }
+
+    pub fn is_nan(self) -> bool { self.form == Form::NaN }
+
+    /// The nearest `f64`; digits past its precision are lost.
+    ///
+    /// ```nabi
+    /// assert(postgres::Numeric::new(15, 1).to_f64() == 1.5);
+    /// ```
+    pub fn to_f64(self) -> f64 {
+        match self.form {
+            Form::Finite => try self.to_str().parse::<f64>() catch _ { f64::NAN },
+            Form::NaN => f64::NAN,
+            Form::Infinity => f64::INFINITY,
+            Form::NegInfinity => f64::NEG_INFINITY,
+        }
+    }
+
+    /// The whole number it is; `none` when it has a fraction or is not
+    /// finite.
+    ///
+    /// ```nabi
+    /// assert(postgres::Numeric::new(300, 2).to_int() == 3 && postgres::Numeric::new(15, 1).to_int() == none);
+    /// ```
+    pub fn to_int(self) -> int | none {
+        if self.form != Form::Finite { return none; }
+        let ten: int = 10;
+        let (q, r) = self.n.div_rem(ten.pow(self.scale as u32));
+        if r.is_zero() { q } else { none }
+    }
+
+    /// The same number written with the fewest digits after the point.
+    fn trimmed(self) -> (int, usize) {
+        let (n, s) = (self.n, self.scale);
+        if n.is_zero() { return (n, 0usize); }
+        let ten: int = 10;
+        while s > 0 {
+            let (q, r) = n.div_rem(ten);
+            if !r.is_zero() { break; }
+            n = q;
+            s -= 1;
+        }
+        (n, s)
+    }
+}
+
+fn read(s: str) -> Numeric | none {
+    let (m, exp) = match s.find("e") ?? s.find("E") {
+        i: usize => {
+            let e = try? s[i + 1:].parse::<i32>();
+            (s[0:i], e?)
+        },
+        none => (s, 0),
+    };
+    let neg = m.starts_with("-");
+    let body = if neg || m.starts_with("+") { m[1:] } else { m };
+    let (whole, frac) = body.split_once(".") ?? (body, "");
+    let digits = whole + frac;
+    if digits.is_empty() || !digits.as_bytes().iter().all(|c| b'0' <= c <= b'9') { return none; }
+    let scale = frac.len() as i64 - exp as i64;
+    if scale > MAX_SCALE as i64 || digits.len() as i64 - scale > MAX_WHOLE as i64 { return none; }
+    let n = (try? digits.parse::<int>())?;
+    if scale < 0 {
+        let ten: int = 10;
+        n = n * ten.pow((-scale) as u32);
+        scale = 0;
+    }
+    Numeric::new(if neg { -n } else { n }, scale as usize)
+}
+
+impl Display for Numeric {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = match self.form {
+            Form::NaN => "NaN",
+            Form::Infinity => "Infinity",
+            Form::NegInfinity => "-Infinity",
+            Form::Finite => {
+                let d = self.n.abs().to_str();
+                if d.len() <= self.scale { d = "0".repeat(self.scale + 1 - d.len()) + d; }
+                let cut = d.len() - self.scale;
+                let sign = if self.n.is_negative() { "-" } else { "" };
+                if self.scale == 0 { sign + d } else { f"{sign}{d[0:cut]}.{d[cut:]}" }
+            },
+        };
+        try f.write_str(s)
+    }
+}
+
+impl Debug for Numeric {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"Numeric({self})") }
+}
+
+impl PartialEq for Numeric {
+    /// By value: 1.5 equals 1.50. NaN equals NaN, as in PostgreSQL.
+    fn eq(self, o: Numeric) -> bool { self.form == o.form && self.trimmed() == o.trimmed() }
+    fn ne(self, o: Numeric) -> bool { !self.eq(o) }
+}
+
+/// The largest base-10000 group, and how many groups a server may send:
+/// 131072 digits before the point and 16383 after.
+const GROUPS: usize = 40000;
+
+/// The binary form: `count`, the power of 10000 of the first group, the
+/// sign and the digits after the point, then the groups. `none` when it
+/// is malformed.
+pub(pkg) fn from_wire(b: Slice<u8>) -> Numeric | none {
+    if b.len() < 8 || b.len() % 2 != 0 { return none; }
+    let word = |i: usize| ((b[i] as u32) << 8 | b[i + 1] as u32);
+    let count = word(0) as usize;
+    let weight = (word(2) as u16) as i16 as i64;
+    let sign = word(4);
+    let scale = word(6) as usize;
+    if count > GROUPS || b.len() != 8 + count * 2 || scale > MAX_SCALE { return none; }
+    match sign {
+        0xC000 => return Numeric::nan(),
+        0xD000 => return Numeric::infinity(),
+        0xF000 => return Numeric::neg_infinity(),
+        0x0000 | 0x4000 => {},
+        _ => return none,
+    }
+    // The digits as text: parsing them is faster than a product a group.
+    let out = StrBuf::new();
+    for i in 0..count {
+        let g = word(8 + i * 2);
+        if g > 9999 { return none; }
+        out.push_str(f"{g:04}");
+    }
+    let text = out.to_str();
+    // The point stands after `whole` of them.
+    let whole = (weight + 1) * 4;
+    let end = whole + scale as i64;
+    if count == 0 || end <= 0 {
+        // A server never sends digits it would not show.
+        if count > 0 { return none; }
+        return Numeric::new(0, scale);
+    }
+    let len = text.len() as i64;
+    if end > len {
+        text += "0".repeat((end - len) as usize);
+    } else if end < len {
+        for c in text[end as usize:].as_bytes() {
+            if c != b'0' { return none; }
+        }
+        text = text[0:end as usize];
+    }
+    let n = (try? text.parse::<int>())?;
+    Numeric::new(if sign == 0x4000 { -n } else { n }, scale)
+}

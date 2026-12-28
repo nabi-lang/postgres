@@ -1,0 +1,153 @@
+use sup::{fails, tag, url};
+use pkg::{Connection, ErrorKind, Pool, PoolOptions, Statement, Transaction, Value};
+use core::future::TryAsyncFuture;
+
+/// Run `f` with a pool; its errors fail the test.
+fn with(o: PoolOptions, f: fn(Pool) -> TryAsyncFuture<(), any Error>) {
+    task::block_on(async { try await f(try Pool::new(url(), o)) catch e { panic(f"{e}"); } });
+}
+
+async fn pid(db: Connection) throws -> i64 { try (try await db.query_row("SELECT pg_backend_pid()")).get::<i64>(0) }
+
+#[test]
+#[ignore]
+fn many_tasks() {
+    with(PoolOptions { max: 4 }, async |p: Pool| {
+        let ts: List<task::Task<i64>> = List::new();
+        for i in 0..200 {
+            ts.push(task::spawn(async {
+                let r = try! await p.query_row("SELECT $1::bigint * 2, pg_sleep(0.001)", [i]);
+                try! r.get::<i64>(0)
+            }));
+        }
+        assert_eq((await task::join(ts)).sum(), 39800);
+        assert(1 <= p.idle_count() <= 4 && p.in_use() == 0, f"{p.idle_count()} {p.in_use()}");
+    });
+}
+
+#[test]
+#[ignore]
+fn nothing_is_left_behind() {
+    with(PoolOptions { max: 1 }, async |p: Pool| {
+        let first = {
+            let db = try await p.get();
+            try await db.execute_batch("SET search_path = 'nowhere'; LISTEN x; CREATE TEMP TABLE t(n int)");
+            _ = try await db.prepare("SELECT 1");
+            let _tx = try await db.begin();
+            try await db.execute("INSERT INTO pg_temp.t VALUES (1)");
+            try await pid(db)
+        };
+        let db = try await p.get();
+        assert_eq(try await pid(db), first);
+        assert(db.is_autocommit());
+        assert(try await db.query_value("SHOW search_path") == Value::Text("\"$user\", public"));
+        assert(try await db.query_value("SELECT count(*) FROM pg_listening_channels()") == Value::Integer(0));
+        assert(try await db.query_value("SELECT to_regclass('pg_temp.t') IS NULL") == Value::Bool(true));
+    });
+}
+
+#[test]
+#[ignore]
+fn what_outlives_its_connection() {
+    with(PoolOptions { max: 1 }, async |p: Pool| {
+        let kept: List<Transaction> = List::new();
+        let stmts: List<Statement> = List::new();
+        {
+            let db = try await p.get();
+            stmts.push(try await db.prepare("SELECT 1"));
+            kept.push(try await db.begin());
+        }
+        // The connection was given back, its transaction rolled back.
+        let db = try await p.get();
+        assert(db.is_autocommit());
+        assert((await fails(stmts[0].query())).message() == "the connection is closed");
+        let tx = try await db.begin();
+        assert((await fails(kept[0].commit())).message() == "the connection is closed");
+        kept.clear();
+        assert(!db.is_autocommit());
+        try await tx.commit();
+    });
+}
+
+#[test]
+#[ignore]
+fn locks_are_let_go_at_once() {
+    with(PoolOptions { max: 2 }, async |p: Pool| {
+        let name = f"locks_{tag()}";
+        try await p.execute_batch(f"DROP TABLE IF EXISTS {name}; CREATE TABLE {name}(n int)");
+        {
+            let db = try await p.get();
+            let _tx = try await db.begin();
+            try await db.execute(f"LOCK TABLE {name}");
+        }
+        // The link lies in the pool; nobody has read its answer yet.
+        let c = try await Connection::connect(url());
+        try await c.execute_batch(f"SET lock_timeout = '2s'; DROP TABLE {name}");
+    });
+}
+
+#[test]
+#[ignore]
+fn exhausted() {
+    with(PoolOptions { max: 1, acquire_timeout: Duration::ms(100) }, async |p: Pool| {
+        {
+            let _db = try await p.get();
+            let e = await fails(p.query("SELECT 1"));
+            assert(e.kind() == ErrorKind::Timeout && e.message().contains("PoolOptions.max") && p.in_use() == 1, f"{e}");
+        }
+        assert(try await p.query_value("SELECT 1") == Value::Integer(1));
+    });
+}
+
+#[test]
+#[ignore]
+fn broken_connections_are_replaced() {
+    with(PoolOptions { max: 1 }, async |p: Pool| {
+        let killer = try await Connection::connect(url());
+        let n = {
+            let db = try await p.get();
+            let n = try await pid(db);
+            _ = try await killer.query("SELECT pg_terminate_backend($1::int)", [n]);
+            let e = await fails(db.query("SELECT 1"));
+            assert(e.kind() == ErrorKind::Io && !db.is_open(), f"{e:?}");
+            n
+        };
+        assert(p.idle_count() == 0);
+        // And one that ends while it lies idle.
+        let idle = try (try await p.query_row("SELECT pg_backend_pid()")).get::<i64>(0);
+        assert(idle != n && p.idle_count() == 1);
+        _ = try await killer.query("SELECT pg_terminate_backend($1::int, 2000)", [idle]);
+        assert(try await p.query_value("SELECT 1") == Value::Integer(1));
+    });
+}
+
+#[test]
+#[ignore]
+fn an_abandoned_call_costs_the_connection_only() {
+    with(PoolOptions { max: 1 }, async |p: Pool| {
+        let t = task::spawn(async { _ = try? await p.query("SELECT pg_sleep(10)"); 0 });
+        await task::sleep(Duration::ms(100));
+        t.cancel();
+        let began = Instant::now();
+        assert(try await p.query_value("SELECT 1") == Value::Integer(1));
+        assert(began.elapsed() < Duration::secs(3));
+    });
+}
+
+#[test]
+#[ignore]
+fn closes() {
+    with(PoolOptions {}, async |p: Pool| {
+        {
+            let db = try await p.get();
+            try await p.execute("SELECT 1");
+            assert(p.idle_count() == 1);
+            p.close();
+            assert(p.idle_count() == 0);
+            assert((await fails(p.query("SELECT 1"))).message() == "the pool is closed");
+            // One in use goes on, and is closed when it comes back.
+            try await db.execute("SELECT 1");
+        }
+        assert(p.idle_count() == 0 && p.in_use() == 0);
+    });
+}

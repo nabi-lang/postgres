@@ -1,0 +1,458 @@
+//! `Connection`: a session with the server.
+
+use pkg::error::misuse;
+use pkg::pool::Pool;
+use pkg::rows::Rows;
+use pkg::session::{Outcome, cancel, login, run, simple, sync};
+use pkg::wire::{Link, Notification, Phase, Shared, Socket, aside, begin, closed, dial, kill, next_raw, put_msg, send_now, skip, within};
+use pkg::{Config, CopyIn, CopyOut, ErrorKind, FromRow, Param, PostgresError, Row, Statement, Transaction, Value};
+use core::future::TryAsyncFuture;
+use core::sync::SemaphorePermit;
+use core::task::TimeoutError;
+
+/// After a cancel, how long to wait for the server to say so.
+const CANCEL_WAIT: Duration = Duration::secs(5);
+
+/// A session with the server. Its methods are those of the `sqlite`
+/// package's `Connection`, awaited. One statement runs at a time; a
+/// connection may move to another task, and tasks that work at once take
+/// one each from a `Pool`.
+///
+/// It is closed when its owner leaves scope, or goes back to the pool it
+/// came from.
+///
+/// ```nabi norun
+/// async fn main() throws {
+///     let db = try await postgres::Connection::connect("postgres://app@localhost/shop?sslmode=disable");
+///     let r = try await db.query_row("SELECT $1::int + 1 AS n", [41]);
+///     assert(try r.get::<i32>("n") == 42);
+/// }
+/// ```
+pub struct Connection {
+    pub(pkg) l: Shared;
+    /// Cleared when the link leaves this connection: a `Transaction` or
+    /// `Statement` that outlives it finds out here.
+    pub(pkg) live: Atomic<bool>;
+    pub(pkg) cfg: Config;
+    pub(pkg) home: Pool | none;
+    pub(pkg) permit: SemaphorePermit | none;
+}
+
+impl Drop for Connection {
+    fn drop(ref self) { self.release(); }
+}
+
+impl Debug for Connection {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"Connection {{ config: {self.cfg:?}, open: {self.is_open()} }}"); }
+}
+
+impl Connection {
+    /// Connect as the URL says; `Config::parse` tells its form. The
+    /// connection is encrypted unless the URL has `sslmode=disable`.
+    pub async fn connect(url: str) throws (PostgresError) -> Connection { try await Connection::connect_with(try Config::parse(url)) }
+
+    /// Connect as `c` says.
+    ///
+    /// ```nabi norun
+    /// async fn open() throws -> postgres::Connection {
+    ///     try await postgres::Connection::connect_with(postgres::Config { user: "app", database: "shop" })
+    /// }
+    /// ```
+    pub async fn connect_with(c: Config) throws (PostgresError) -> Connection {
+        let l = try await open_link(c);
+        Connection { l: l, live: Atomic::new(true), cfg: c, home: none, permit: none }
+    }
+
+    pub(pkg) fn of(l: Shared, c: Config, home: Pool, permit: SemaphorePermit) -> Connection {
+        Connection { l: l, live: Atomic::new(true), cfg: c, home: home, permit: permit }
+    }
+
+    /// `true` until it is closed or broken.
+    pub fn is_open(self) -> bool { !self.l.is_empty() && !(self.l[0].sock is Socket::Closed) }
+
+    /// `true` outside a transaction.
+    pub fn is_autocommit(self) -> bool { !self.is_open() || self.l[0].tx == b'I' }
+
+    /// A setting the server reported: `server_version`, `TimeZone`,
+    /// `in_hot_standby`, ..
+    pub fn setting(self, name: str) -> str | none { self.l.first()?.settings.get(name) ?? none }
+
+    /// Close the connection now. One from a pool is closed too, not given
+    /// back.
+    pub fn close(self) {
+        self.live.store(false);
+        bye(self.l);
+    }
+
+    /// Give the link back to the pool, or close it.
+    fn release(ref self) {
+        if !self.live.swap(false) { return; }
+        let home = self.home ?? {
+            bye(self.l);
+            return;
+        };
+        // Still in a transaction: undone before anyone waits on its locks.
+        if self.is_open() && self.l[0].phase == Phase::Idle && self.l[0].tx != b'I' {
+            undo(self.l, "ROLLBACK");
+            self.l[0].tx = b'I';
+        }
+        if !self.is_open() || self.l[0].phase != Phase::Idle {
+            bye(self.l);
+            return;
+        }
+        if let l: Link = self.l.pop() { home.put_back(l); }
+    }
+
+    /// Run `f` within the time limit, and close what cannot be used
+    /// after it.
+    pub(pkg) async fn call<T>(self, f: TryAsyncFuture<T, PostgresError>) throws (PostgresError) -> T { try await limited(self.l, self.cfg, f) }
+
+    async fn outcome(self, sql: str, ps: List<Param>, want: bool) throws (PostgresError) -> Outcome {
+        try await self.call(run(self.l, sql, ps, self.cfg.statement_cache, want))
+    }
+
+    /// Prepare `sql`, to learn its parameters and columns, or to run it
+    /// many times. Every statement is kept prepared by its text
+    /// (`Config.statement_cache`), so this is not needed for speed.
+    ///
+    /// ```nabi norun
+    /// async fn fill(db: postgres::Connection) throws {
+    ///     let ins = try await db.prepare("INSERT INTO t VALUES ($1)");
+    ///     for n in 0..10 { try await ins.execute([n as i64]); }
+    /// }
+    /// ```
+    pub async fn prepare(self, sql: str) throws (PostgresError) -> Statement { try await Statement::prepare(self, sql) }
+
+    /// Run one statement with parameters `ps` (`$1`, `$2` .. in order).
+    /// The number of rows it inserted, updated or deleted.
+    ///
+    /// ```nabi norun
+    /// async fn add(db: postgres::Connection, name: str) throws {
+    ///     try await db.execute("INSERT INTO users(name) VALUES ($1)", [name]);
+    /// }
+    /// ```
+    #[discardable]
+    pub async fn execute(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> u64 { (try await self.outcome(sql, ps, false)).count }
+
+    /// Run every statement of `sql`, which takes no parameters: schema
+    /// scripts, settings. They run as one transaction unless `sql`
+    /// begins its own.
+    ///
+    /// ```nabi norun
+    /// async fn schema(db: postgres::Connection) throws {
+    ///     try await db.execute_batch("CREATE TABLE a(x int); CREATE TABLE b(y int);");
+    /// }
+    /// ```
+    pub async fn execute_batch(self, sql: str) throws (PostgresError) { _ = try await self.call(simple(self.l, sql)); }
+
+    /// Every row of a query with parameters `ps`. `stream` reads a large
+    /// result a part at a time.
+    ///
+    /// ```nabi norun
+    /// async fn names(db: postgres::Connection) throws {
+    ///     for r in try await db.query("SELECT name FROM users WHERE age > $1", [30]) {
+    ///         println(try r.get::<str>("name"));
+    ///     }
+    /// }
+    /// ```
+    pub async fn query(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> List<Row> { (try await self.outcome(sql, ps, true)).rows }
+
+    /// Every row of a query as a `T`, a struct with `#[derive(Sql)]`.
+    ///
+    /// ```nabi norun
+    /// #[derive(postgres::Sql)]
+    /// struct User { id: i64; name: str; email: str | none; }
+    ///
+    /// async fn all(db: postgres::Connection) throws -> List<User> {
+    ///     try await db.query_as::<User>("SELECT id, name, email FROM users")
+    /// }
+    /// ```
+    pub async fn query_as<T: FromRow>(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> List<T> {
+        let out: List<T> = List::new();
+        for r in try await self.query(sql, ps) { out.push(try r.to::<T>()); }
+        out
+    }
+
+    /// The first row of a query; an error when there is none.
+    pub async fn query_row(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> Row {
+        try await self.query_opt(sql, ps) ?? { throw no_rows(sql); }
+    }
+
+    /// The first row of a query, or `none`.
+    pub async fn query_opt(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> Row | none { (try await self.query(sql, ps)).first() }
+
+    /// The first column of the first row of a query; `Null` when there is
+    /// no row.
+    pub async fn query_value(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> Value {
+        match try await self.query_opt(sql, ps) {
+            r: Row => try r.value(0),
+            none => Value::Null,
+        }
+    }
+
+    /// Run a query and read its rows a part at a time, `batch` rows held
+    /// at once. The connection runs nothing else until `Rows` is read to
+    /// its end or dropped.
+    ///
+    /// ```nabi norun
+    /// async fn export(db: postgres::Connection) throws {
+    ///     let rows = try await db.stream("SELECT id FROM events");
+    ///     while let r = try await rows.next() { println(try r.get::<i64>("id")); }
+    /// }
+    /// ```
+    pub async fn stream(self, sql: str, ps: List<Param> = [], batch: u32 = 256) throws (PostgresError) -> Rows {
+        if batch == 0 { throw misuse("a batch holds at least 1 row"); }
+        try await self.call(Rows::open(self, sql, ps, batch))
+    }
+
+    /// Start a transaction (`BEGIN`). It rolls back when dropped before
+    /// `commit`.
+    ///
+    /// ```nabi norun
+    /// async fn transfer(db: postgres::Connection, n: i64) throws {
+    ///     let tx = try await db.begin();
+    ///     try await db.execute("UPDATE acct SET bal = bal - $1 WHERE id = 1", [n]);
+    ///     try await db.execute("UPDATE acct SET bal = bal + $1 WHERE id = 2", [n]);
+    ///     try await tx.commit();
+    /// }
+    /// ```
+    pub async fn begin(self, options: TxOptions = TxOptions {}) throws (PostgresError) -> Transaction {
+        if !self.is_autocommit() { throw misuse("a transaction is open already; nest with `savepoint` instead"); }
+        try await Transaction::start(self, options.sql(), "COMMIT", "ROLLBACK")
+    }
+
+    /// Start a savepoint: a transaction in the open one. It rolls back to
+    /// where it started when dropped before `commit`.
+    pub async fn savepoint(self) throws (PostgresError) -> Transaction {
+        if self.is_autocommit() { throw misuse("a savepoint needs an open transaction: `begin` one first"); }
+        // Our own names: none comes from outside.
+        self.l[0].made += 1;
+        let n = f"nabi_{self.l[0].made}";
+        try await Transaction::start(self, f"SAVEPOINT {n}", f"RELEASE SAVEPOINT {n}", f"ROLLBACK TO SAVEPOINT {n}; RELEASE SAVEPOINT {n}")
+    }
+
+    /// Start a `COPY .. FROM STDIN`, the fast way to load many rows.
+    ///
+    /// ```nabi norun
+    /// async fn load(db: postgres::Connection) throws {
+    ///     let c = try await db.copy_in("COPY users(id, name) FROM STDIN");
+    ///     for i in 0..1000 { try await c.row([i as i64, f"user {i}"]); }
+    ///     assert(try await c.finish() == 1000);
+    /// }
+    /// ```
+    pub async fn copy_in(self, sql: str) throws (PostgresError) -> CopyIn { try await self.call(CopyIn::open(self, sql)) }
+
+    /// Start a `COPY .. TO STDOUT`: its output as the server writes it.
+    pub async fn copy_out(self, sql: str) throws (PostgresError) -> CopyOut { try await self.call(CopyOut::open(self, sql)) }
+
+    /// Receive what is sent to `channel` with `NOTIFY` or `pg_notify`,
+    /// through `notification`.
+    pub async fn listen(self, channel: str) throws (PostgresError) { try await self.execute_batch("LISTEN " + try quoted(channel)); }
+
+    /// Stop receiving from `channel`.
+    pub async fn unlisten(self, channel: str) throws (PostgresError) { try await self.execute_batch("UNLISTEN " + try quoted(channel)); }
+
+    /// Send `payload` to `channel`: to everyone listening, once the open
+    /// transaction commits.
+    pub async fn notify(self, channel: str, payload: str = "") throws (PostgresError) {
+        _ = try await self.query("SELECT pg_notify($1, $2)", [channel, payload]);
+    }
+
+    /// The next notification; `none` when `timeout` passes first. Giving
+    /// up the wait loses nothing.
+    pub async fn notification(self, timeout: Duration | none = none) throws (PostgresError) -> Notification | none {
+        if !self.is_open() { throw closed(); }
+        if let n: Notification = self.l[0].notes.pop_front() { return n; }
+        // Takes in answers owed, and checks that nothing else is going on.
+        try await self.call(settle(self.l));
+        let wait = waiting(self.l);
+        try {
+            match timeout {
+                d: Duration => await within(d, wait),
+                none => await wait,
+            }
+        } catch _: TimeoutError { none } catch e: PostgresError {
+            if e.fatal { kill(self.l); }
+            throw e;
+        }
+    }
+
+    /// What cancels the statement running here, from another task.
+    ///
+    /// ```nabi norun
+    /// async fn main() throws {
+    ///     let db = try await postgres::Connection::connect("postgres://app@localhost/shop");
+    ///     let stop = db.cancel_token();
+    ///     task::spawn(async { await task::sleep(Duration::secs(1)); try? await stop.cancel() });
+    ///     try await db.execute("SELECT pg_sleep(60)") catch e {
+    ///         assert(e.kind() == postgres::ErrorKind::Interrupt);
+    ///     };
+    /// }
+    /// ```
+    pub fn cancel_token(self) -> CancelToken {
+        match self.l.first() {
+            l: Link => CancelToken { cfg: self.cfg, pid: l.pid, key: l.key.clone().freeze() },
+            none => CancelToken { cfg: self.cfg, pid: 0, key: List::<u8>::new().freeze() },
+        }
+    }
+}
+
+pub(pkg) fn no_rows(sql: str) -> PostgresError {
+    PostgresError::new(ErrorKind::Range, "the query gave no rows; use `query_opt` when there may be none").with_sql(sql)
+}
+
+/// A new link, logged in. It comes in a list, as everywhere: up to Nabi
+/// 0.2.16 a throwing future that gives a socket itself cannot be passed
+/// on ("`r` holds a `Poll<Link>` that is never closed", in core).
+pub(pkg) async fn open_link(c: Config) throws (PostgresError) -> Shared {
+    try c.check();
+    let l: Shared = [Link::new(Socket::Closed, c.max_message)];
+    let work = async || {
+        try await dial(l, c);
+        try await login(l, c);
+    };
+    try await within(c.connect_timeout, work()) catch _: TimeoutError {
+        kill(l);
+        throw PostgresError { kind: ErrorKind::Timeout, msg: f"no connection to {c.host}:{c.port} within {c.connect_timeout:?}", fatal: true };
+    } catch e: PostgresError {
+        kill(l);
+        throw e;
+    };
+    l
+}
+
+/// Run `f`, a request on `l`, within `c.query_timeout`.
+pub(pkg) async fn limited<T>(l: Shared, c: Config, f: TryAsyncFuture<T, PostgresError>) throws (PostgresError) -> T {
+    try {
+        match c.query_timeout {
+            d: Duration => await within(d, f),
+            none => await f,
+        }
+    } catch _: TimeoutError {
+        await recover(l, c);
+        throw PostgresError::new(ErrorKind::Timeout, f"the statement did not finish within {c.query_timeout ?? Duration::ZERO:?}, and was cancelled");
+    } catch e: PostgresError {
+        if e.fatal { kill(l); }
+        throw e;
+    }
+}
+
+/// Make `l` usable after a request on it was given up: stop it on the
+/// server and read its answers. Closes `l` when that fails.
+async fn recover(l: Shared, c: Config) {
+    if l.is_empty() { return; }
+    // Half a request may be on its way: there is no going on from there.
+    if !l[0].sent || l[0].phase != Phase::Busy {
+        kill(l);
+        return;
+    }
+    let work = async || {
+        try await cancel(c, l[0].pid, l[0].key);
+        if l[0].half { try await sync(l); } else { try await skip(l); }
+    };
+    try await within(CANCEL_WAIT, work()) catch _ { kill(l); };
+}
+
+async fn settle(l: Shared) throws (PostgresError) {
+    try await begin(l);
+    l[0].phase = Phase::Idle;
+}
+
+async fn waiting(l: Shared) throws (PostgresError) -> Notification | none {
+    loop {
+        if let n: Notification = l[0].notes.pop_front() { return n; }
+        let m = try await next_raw(l);
+        if m.tag == b'E' {
+            // The server is going away, and says why.
+            let e = try pkg::wire::server_error(m.body, "");
+            e.fatal = true;
+            throw e;
+        }
+        if !(try aside(l, m)) { throw pkg::error::protocol(f"message {m.tag} while waiting"); }
+    }
+}
+
+/// Send the simple query `sql` without waiting; its answer is owed.
+pub(pkg) fn undo(l: Shared, sql: str) {
+    let b: List<u8> = List::new();
+    let ok = try { put_msg(b, b'Q', |o| pkg::wire::put_str(o, sql)); send_now(l, b) } catch _ { false };
+    if ok { l[0].owed += 1; } else { kill(l); }
+}
+
+/// Say goodbye when nothing is going on, then close.
+fn bye(l: Shared) {
+    if !l.is_empty() && l[0].phase == Phase::Idle { _ = send_now(l, [b'X', 0, 0, 0, 4]); }
+    kill(l);
+}
+
+/// A name in double quotes, which holds whatever it may. Only for
+/// `LISTEN`, which takes no parameter.
+fn quoted(name: str) throws (PostgresError) -> str {
+    if name.is_empty() || name.contains("\0") || name.len() > 63 { throw misuse("a channel name has 1 to 63 bytes and no NUL character"); }
+    "\"" + name.replace("\"", "\"\"") + "\""
+}
+
+/// How much a transaction sees of others running at the same time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Isolation {
+    /// The server's default, usually read committed.
+    Default,
+    ReadCommitted,
+    /// One snapshot for the whole transaction.
+    RepeatableRead,
+    /// As if transactions ran one after another; be ready to run it again
+    /// (`PostgresError::is_retryable`).
+    Serializable,
+}
+
+/// How `Connection::begin` starts a transaction.
+///
+/// ```nabi
+/// let o = postgres::TxOptions { isolation: Serializable, read_only: true };
+/// assert(o.read_only);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TxOptions {
+    pub isolation: Isolation = Isolation::Default;
+    pub read_only: bool = false;
+}
+
+impl TxOptions {
+    fn sql(self) -> str {
+        let level = match self.isolation {
+            Isolation::Default => "",
+            Isolation::ReadCommitted => " ISOLATION LEVEL READ COMMITTED",
+            Isolation::RepeatableRead => " ISOLATION LEVEL REPEATABLE READ",
+            Isolation::Serializable => " ISOLATION LEVEL SERIALIZABLE",
+        };
+        "BEGIN" + level + if self.read_only { " READ ONLY" } else { "" }
+    }
+}
+
+/// Cancels the statement a connection runs. It can go to another task or
+/// thread, and does nothing when the connection is idle.
+#[derive(Clone)]
+pub struct CancelToken {
+    cfg: Config;
+    pid: u32;
+    key: FrozenList<u8>;
+}
+
+impl Debug for CancelToken {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str("CancelToken { .. }"); }
+}
+
+impl CancelToken {
+    /// Ask the server to stop the statement; it then fails with
+    /// `ErrorKind::Interrupt`. Throws when the server cannot be reached.
+    pub async fn cancel(self) throws (PostgresError) {
+        if self.pid == 0 { return; }
+        let c = self.cfg;
+        try await within(c.connect_timeout, cancel(c, self.pid, self.key.to_list())) catch _: TimeoutError {
+            throw PostgresError::new(ErrorKind::Timeout, "the cancel request timed out");
+        } catch e: PostgresError {
+            e.fatal = false;
+            throw e;
+        };
+    }
+}

@@ -1,0 +1,45 @@
+use sup::err_of;
+use pkg::ErrorKind;
+use pkg::scram::{Binding, Client, end_point};
+
+// The example of RFC 7677, section 3.
+const NONCE: str = "rOprNGfwEbeRWgbNEkqO";
+const CHALLENGE: str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+
+#[test]
+fn rfc_7677() {
+    let c = Client::new(Binding::None, NONCE);
+    assert_eq(c.hello(), "n,,n=,r=rOprNGfwEbeRWgbNEkqO");
+    c.first = "n=user,r=" + NONCE;
+    let last = try c.prove("pencil", CHALLENGE) catch e { panic(f"{e}"); };
+    assert_eq(last, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+    try! c.check("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+    for m in ["v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjm95G4=", "v=", "v=AAAA", "e=other-error", "x", ""] {
+        let e = err_of(|| { try c.check(m); });
+        assert(e.kind() == ErrorKind::Auth, m);
+    }
+}
+
+#[test]
+fn hostile_challenges() {
+    let tail = "abc,s=W22ZaJ0SNY7soEsUEjb6gQ==";
+    for m in ["", "r=x", f"r={NONCE},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", f"r=other{tail},i=4096", f"r={NONCE}{tail},i=1", f"r={NONCE}{tail},i=4000000000", f"r={NONCE}{tail},i=-1", f"r={NONCE}{tail},i=x", f"r={NONCE}abc,s=,i=4096", f"r={NONCE}abc,s=***,i=4096", f"m=ext,r={NONCE}{tail},i=4096"] {
+        let e = err_of(|| {
+            let c = Client::new(Binding::None, NONCE);
+            _ = c.hello();
+            _ = try c.prove("pencil", m);
+        });
+        assert(e.kind() == ErrorKind::Auth && !e.message().contains("pencil"), m);
+    }
+    // Before the exchange there is nothing to check against.
+    let e = err_of(|| { try Client::new(Binding::None, NONCE).check("v="); });
+    assert(e.kind() == ErrorKind::Auth);
+}
+
+#[test]
+fn binding() {
+    assert(Client::new(Binding::NotOffered, "n").hello().starts_with("y,,"));
+    assert(Client::new(Binding::EndPoint([1u8]), "n").hello().starts_with("p=tls-server-end-point,,"));
+    // Not DER, or cut short.
+    assert(end_point([]) is none && end_point([0x30u8, 0x82, 0xff, 0xff]) is none && end_point([0x30u8, 0x84, 0xff, 0xff, 0xff, 0xff]) is none);
+}

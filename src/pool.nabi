@@ -1,0 +1,179 @@
+//! `Pool`: connections shared by the tasks of a service.
+
+use pkg::connection::open_link;
+use pkg::error::misuse;
+use pkg::session::simple;
+use pkg::wire::{Link, Shared, Socket, kill, send_now, stirred, within};
+use pkg::{Config, Connection, ErrorKind, FromRow, Param, PostgresError, Row, Value};
+use core::sync::Semaphore;
+use core::task::TimeoutError;
+
+/// How a `Pool` behaves. Every field has a default.
+///
+/// ```nabi
+/// let o = postgres::PoolOptions { max: 20 };
+/// assert(o.acquire_timeout == Duration::secs(30));
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PoolOptions {
+    /// Connections open at once.
+    pub max: usize = 10;
+    /// Longest wait for a free one.
+    pub acquire_timeout: Duration = Duration::secs(30);
+    /// One idle for longer is closed instead of used.
+    pub idle_timeout: Duration = Duration::mins(10);
+    /// One older than this is closed when it comes back.
+    pub max_lifetime: Duration = Duration::mins(30);
+}
+
+/// Idle this long, a connection is tried before it is given out, in case
+/// the way to the server broke without a sign.
+const CHECK_AFTER: Duration = Duration::secs(5);
+
+/// Connections for a service. Copies share them, and any task may use
+/// one. A connection goes back when its owner leaves scope: its open
+/// transaction is rolled back, and `SET` and `LISTEN` are undone before
+/// the next use.
+///
+/// ```nabi norun
+/// async fn main() throws {
+///     let pool = try postgres::Pool::new("postgres://app@localhost/shop?sslmode=disable");
+///     let n = try await pool.query_value("SELECT count(*) FROM users");
+///
+///     let db = try await pool.get();          // for more than one statement
+///     let tx = try await db.begin();
+///     try await db.execute("DELETE FROM users WHERE id = $1", [7]);
+///     try await tx.commit();
+/// }
+/// ```
+pub struct Pool {
+    cfg: Config;
+    opts: PoolOptions;
+    slots: Semaphore;
+    idle: Mutex<List<Link>>;
+    closed: Atomic<bool>;
+}
+
+impl Debug for Pool {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"Pool {{ config: {self.cfg:?}, options: {self.opts:?}, idle: {self.idle_count()} }}"); }
+}
+
+impl Pool {
+    /// A pool for the server the URL names. It connects when a
+    /// connection is first needed.
+    pub fn new(url: str, options: PoolOptions = PoolOptions {}) throws (PostgresError) -> Pool { try Pool::with_config(try Config::parse(url), options) }
+
+    /// A pool that connects as `c` says.
+    pub fn with_config(c: Config, options: PoolOptions = PoolOptions {}) throws (PostgresError) -> Pool {
+        try c.check();
+        if options.max == 0 { throw misuse("a pool needs room for at least 1 connection"); }
+        Pool { cfg: c, opts: options, slots: Semaphore::new(options.max), idle: Mutex::new(List::new()), closed: Atomic::new(false) }
+    }
+
+    /// A connection of your own until it leaves scope. Waits when all are
+    /// in use.
+    pub async fn get(self) throws (PostgresError) -> Connection {
+        if self.closed.load() { throw misuse("the pool is closed"); }
+        let permit = try await task::within(self.opts.acquire_timeout, self.slots.acquire_async()) catch _: TimeoutError {
+            throw PostgresError::new(ErrorKind::Timeout, f"no connection was free within {self.opts.acquire_timeout:?}: all {self.opts.max} of the pool are in use; hold them for a shorter time, or raise `PoolOptions.max`");
+        };
+        while let l: Link = self.take() {
+            let s: Shared = [l];
+            if try await self.fit(s) catch _ { false } { return Connection::of(s, self.cfg, self, permit); }
+            kill(s);
+        }
+        Connection::of(try await open_link(self.cfg), self.cfg, self, permit)
+    }
+
+    fn take(self) -> Link | none {
+        using g = self.idle.lock() { g.get().pop() }
+    }
+
+    /// Whether the idle connection `s` can be given out.
+    async fn fit(self, s: Shared) throws (PostgresError) -> bool {
+        if s[0].used.elapsed() > self.opts.idle_timeout || s[0].sock is Socket::Closed { return false; }
+        let asked = async || {
+            if s[0].touched {
+                // Settings, listeners and prepared statements go.
+                _ = try await simple(s, "DISCARD ALL");
+                s[0].touched = false;
+                s[0].cache.clear();
+                s[0].order.clear();
+                s[0].notes.clear();
+            } else if s[0].used.elapsed() > CHECK_AFTER || s[0].owed == 0 && await stirred(s) {
+                _ = try await simple(s, "");
+            }
+            true
+        };
+        try await within(self.cfg.connect_timeout, asked()) catch _: TimeoutError { false } catch e: PostgresError { throw e; }
+    }
+
+    /// A connection comes back.
+    pub(pkg) fn put_back(self, l: Link) {
+        if self.closed.load() || l.born.elapsed() > self.opts.max_lifetime {
+            let s: Shared = [l];
+            _ = send_now(s, [b'X', 0, 0, 0, 4]);
+            kill(s);
+            return;
+        }
+        using g = self.idle.lock() { g.get().push(l); }
+    }
+
+    /// Connections open and not in use.
+    pub fn idle_count(self) -> usize {
+        using g = self.idle.lock() { g.get().len() }
+    }
+
+    /// Connections in use, or being opened.
+    pub fn in_use(self) -> usize { self.opts.max - self.slots.available().min(self.opts.max) }
+
+    /// Close the idle connections, and those in use as they come back.
+    /// `get` throws from now on.
+    pub fn close(self) {
+        self.closed.store(true);
+        while let l: Link = self.take() { self.put_back(l); }
+    }
+
+    /// `Connection::execute` on a free connection.
+    #[discardable]
+    pub async fn execute(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> u64 {
+        let db = try await self.get();
+        try await db.execute(sql, ps)
+    }
+
+    /// `Connection::execute_batch` on a free connection.
+    pub async fn execute_batch(self, sql: str) throws (PostgresError) {
+        let db = try await self.get();
+        try await db.execute_batch(sql);
+    }
+
+    /// `Connection::query` on a free connection.
+    pub async fn query(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> List<Row> {
+        let db = try await self.get();
+        try await db.query(sql, ps)
+    }
+
+    /// `Connection::query_as` on a free connection.
+    pub async fn query_as<T: FromRow>(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> List<T> {
+        let db = try await self.get();
+        try await db.query_as::<T>(sql, ps)
+    }
+
+    /// `Connection::query_row` on a free connection.
+    pub async fn query_row(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> Row {
+        let db = try await self.get();
+        try await db.query_row(sql, ps)
+    }
+
+    /// `Connection::query_opt` on a free connection.
+    pub async fn query_opt(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> Row | none {
+        let db = try await self.get();
+        try await db.query_opt(sql, ps)
+    }
+
+    /// `Connection::query_value` on a free connection.
+    pub async fn query_value(self, sql: str, ps: List<Param> = []) throws (PostgresError) -> Value {
+        let db = try await self.get();
+        try await db.query_value(sql, ps)
+    }
+}

@@ -1,0 +1,245 @@
+//! `CopyIn` and `CopyOut`: bulk loading and unloading with COPY.
+
+use pkg::codec::text;
+use pkg::connection::limited;
+use pkg::error::{misuse, protocol};
+use pkg::session::done;
+use pkg::value::param_value;
+use pkg::wire::{Phase, Shared, begin, closed, flush, kill, next, put_msg, put_str, ready, send_now, server_error, skip};
+use pkg::{Config, Connection, ErrorKind, Param, PostgresError};
+use core::convert::AsBytes;
+
+/// Sent when this much has gathered.
+const PART: usize = 65536;
+
+/// The data of a `COPY .. FROM STDIN` (`Connection::copy_in`). Dropped
+/// before `finish`, nothing is loaded.
+///
+/// ```nabi norun
+/// async fn load(db: postgres::Connection) throws {
+///     let c = try await db.copy_in("COPY users FROM STDIN WITH (FORMAT csv)");
+///     try await c.write("1,ada\n2,bob\n");
+///     assert(try await c.finish() == 2);
+/// }
+/// ```
+pub struct CopyIn {
+    l: Shared;
+    live: Atomic<bool>;
+    cfg: Config;
+    sql: str;
+    open: Atomic<bool>;
+}
+
+impl Drop for CopyIn {
+    fn drop(ref self) {
+        if !self.open.swap(false) || !self.live.load() || self.l.is_empty() || self.l[0].phase != Phase::CopyIn { return; }
+        self.l[0].out.clear();
+        // CopyFail with an empty reason.
+        if send_now(self.l, [b'f', 0, 0, 0, 5, 0]) {
+            self.l[0].owed += 1;
+            self.l[0].phase = Phase::Idle;
+        } else {
+            kill(self.l);
+        }
+    }
+}
+
+/// Send the COPY `sql`, which must be answered with `want`.
+async fn start(l: Shared, sql: str, want: u8) throws (PostgresError) {
+    try await begin(l);
+    if sql.contains("\0") {
+        l[0].phase = Phase::Idle;
+        throw misuse("the SQL holds a NUL character");
+    }
+    try put_msg(l[0].out, b'Q', |o| put_str(o, sql));
+    l[0].half = false;
+    try await flush(l);
+    let m = try await next(l);
+    if m.tag == want { return; }
+    if m.tag == b'E' {
+        let e = try server_error(m.body, sql);
+        if !e.fatal { try await skip(l); }
+        throw e;
+    }
+    // Some other statement: let it end. A COPY that waits for data is
+    // refused first.
+    if m.tag == b'G' {
+        try put_msg(l[0].out, b'f', |o| put_str(o, "not expected"));
+        try await flush(l);
+    }
+    if m.tag == b'Z' { try ready(l, m); } else { try await skip(l); }
+    throw misuse(if want == b'G' { "the statement is not a `COPY .. FROM STDIN`" } else { "the statement is not a `COPY .. TO STDOUT`" });
+}
+
+impl CopyIn {
+    pub(pkg) async fn open(db: Connection, sql: str) throws (PostgresError) -> CopyIn {
+        try await start(db.l, sql, b'G');
+        db.l[0].phase = Phase::CopyIn;
+        CopyIn { l: db.l, live: db.live, cfg: db.cfg, sql: sql, open: Atomic::new(true) }
+    }
+
+    fn check(self) throws (PostgresError) {
+        if !self.open.load() { throw misuse("the COPY is over"); }
+        if !self.live.load() || self.l.is_empty() { throw closed(); }
+        if self.l[0].phase != Phase::CopyIn { throw misuse("the COPY was abandoned half way: connect again"); }
+    }
+
+    /// Add data in the format the COPY names.
+    pub async fn write<B: AsBytes>(self, data: B) throws (PostgresError) {
+        try self.check();
+        let b = data.byte_slice().to_list();
+        let at = 0usize;
+        while at < b.len() {
+            let to = (at + PART).min(b.len());
+            try put_msg(self.l[0].out, b'd', |o| o.extend(b[at:to]));
+            at = to;
+            try await self.spill(PART);
+        }
+    }
+
+    /// Add a row, for a COPY in the default text format. The values are
+    /// escaped.
+    pub async fn row(self, ps: List<Param>) throws (PostgresError) {
+        try self.check();
+        let s = StrBuf::new();
+        for (i, p) in ps.iter().enumerate() {
+            if i > 0 { s.push('\t'); }
+            let v = param_value(p);
+            if v.is_null() {
+                s.push_str("\\N");
+                continue;
+            }
+            for c in text(v).chars() {
+                match c {
+                    '\\' => s.push_str("\\\\"),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\t' => s.push_str("\\t"),
+                    '\0' => throw PostgresError::new(ErrorKind::Data, f"value {i + 1} of the row holds a NUL character, which PostgreSQL cannot store in text"),
+                    _ => s.push(c),
+                }
+            }
+        }
+        s.push('\n');
+        let line = s.to_str();
+        try put_msg(self.l[0].out, b'd', |o| o.extend(line.as_bytes()));
+        try await self.spill(PART);
+    }
+
+    async fn spill(self, from: usize) throws (PostgresError) {
+        if self.l[0].out.len() < from { return; }
+        self.l[0].phase = Phase::Busy;
+        try await limited(self.l, self.cfg, flush(self.l));
+        self.l[0].phase = Phase::CopyIn;
+    }
+
+    /// Load what was written: the number of rows.
+    #[discardable]
+    pub async fn finish(self) throws (PostgresError) -> u64 {
+        try self.check();
+        self.open.store(false);
+        self.l[0].phase = Phase::Busy;
+        try await limited(self.l, self.cfg, self.end())
+    }
+
+    async fn end(self) throws (PostgresError) -> u64 {
+        let l = self.l;
+        try put_msg(l[0].out, b'c', |_| {});
+        try await flush(l);
+        try await finished(l, self.sql)
+    }
+}
+
+/// The end of a COPY: its count, or the error the server found.
+async fn finished(l: Shared, sql: str) throws (PostgresError) -> u64 {
+    let n = 0u64;
+    let failed: PostgresError | none = none;
+    loop {
+        let m = try await next(l);
+        match m.tag {
+            b'C' => n = try done(l, m),
+            b'E' => {
+                let e = try server_error(m.body, sql);
+                if e.fatal { throw e; }
+                failed = e;
+            },
+            b'Z' => {
+                try ready(l, m);
+                break;
+            },
+            t => throw protocol(f"message {t} at the end of a COPY"),
+        }
+    }
+    if let e: PostgresError = failed { throw e; }
+    n
+}
+
+/// The output of a `COPY .. TO STDOUT` (`Connection::copy_out`). Dropped
+/// before its end, it closes the connection: that is cheaper than reading
+/// what may be left.
+///
+/// ```nabi norun
+/// async fn dump(db: postgres::Connection) throws {
+///     let c = try await db.copy_out("COPY users TO STDOUT WITH (FORMAT csv, HEADER)");
+///     while let part = try await c.next() { print(try str::from_utf8(part)); }
+/// }
+/// ```
+pub struct CopyOut {
+    l: Shared;
+    live: Atomic<bool>;
+    cfg: Config;
+    sql: str;
+    open: Atomic<bool>;
+}
+
+impl Drop for CopyOut {
+    fn drop(ref self) {
+        if self.open.swap(false) && self.live.load() && !self.l.is_empty() { kill(self.l); }
+    }
+}
+
+impl CopyOut {
+    pub(pkg) async fn open(db: Connection, sql: str) throws (PostgresError) -> CopyOut {
+        try await start(db.l, sql, b'H');
+        db.l[0].phase = Phase::CopyOut;
+        CopyOut { l: db.l, live: db.live, cfg: db.cfg, sql: sql, open: Atomic::new(true) }
+    }
+
+    /// The next part, a line in the text and csv formats; `none` at the
+    /// end.
+    pub async fn next(self) throws (PostgresError) -> List<u8> | none {
+        if !self.open.load() { return none; }
+        if !self.live.load() || self.l.is_empty() { throw closed(); }
+        if self.l[0].phase != Phase::CopyOut { throw misuse("the COPY was abandoned half way: connect again"); }
+        self.l[0].phase = Phase::Busy;
+        let b = try await limited(self.l, self.cfg, self.part());
+        if b is none { self.open.store(false); } else { self.l[0].phase = Phase::CopyOut; }
+        b
+    }
+
+    async fn part(self) throws (PostgresError) -> List<u8> | none {
+        let l = self.l;
+        let m = try await next(l);
+        match m.tag {
+            b'd' => m.body,
+            b'c' => {
+                _ = try await finished(l, self.sql);
+                none
+            },
+            b'E' => {
+                let e = try server_error(m.body, self.sql);
+                self.open.store(false);
+                if !e.fatal { try await skip(l); }
+                throw e;
+            },
+            t => throw protocol(f"message {t} in a COPY"),
+        }
+    }
+
+    /// Everything left, joined.
+    pub async fn read_all(self) throws (PostgresError) -> List<u8> {
+        let out: List<u8> = List::new();
+        while let b: List<u8> = try await self.next() { out.extend(b); }
+        out
+    }
+}

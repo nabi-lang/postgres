@@ -1,0 +1,160 @@
+//! SCRAM-SHA-256 (RFC 5802, RFC 7677), with channel binding to the TLS
+//! certificate (`SCRAM-SHA-256-PLUS`, RFC 5929) when there is one.
+
+use pkg::{ErrorKind, PostgresError};
+use core::crypto::{HashAlgorithm, Hmac, Secret, constant_time_eq, pbkdf2};
+use core::encoding::base64;
+
+/// RFC 7677's minimum; fewer rounds make a stolen exchange cheap to
+/// guess from.
+const MIN_ROUNDS: u32 = 4096;
+/// A server must not keep us busy for minutes.
+const MAX_ROUNDS: u32 = 2000000;
+
+pub(pkg) const PLAIN: str = "SCRAM-SHA-256";
+pub(pkg) const PLUS: str = "SCRAM-SHA-256-PLUS";
+
+/// How the exchange is tied to the TLS connection.
+#[derive(Clone)]
+pub(pkg) enum Binding {
+    /// No TLS, or a certificate with no defined binding.
+    None,
+    /// We could, but the server did not offer it. A server that did offer
+    /// it learns so that someone removed the offer.
+    NotOffered,
+    /// The certificate's hash (`tls-server-end-point`).
+    EndPoint(List<u8>),
+}
+
+impl Binding {
+    /// The GS2 header.
+    fn header(self) -> str {
+        match self {
+            Binding::None => "n,,",
+            Binding::NotOffered => "y,,",
+            Binding::EndPoint(_) => "p=tls-server-end-point,,",
+        }
+    }
+}
+
+pub(pkg) struct Client {
+    bind: Binding;
+    nonce: str;
+    /// The exchange so far, as the proofs sign it.
+    pub first: str;
+    /// What the server must answer at the end.
+    expect: List<u8>;
+}
+
+fn auth(msg: str) -> PostgresError { PostgresError { kind: ErrorKind::Auth, msg: msg, fatal: true } }
+
+impl Client {
+    /// `nonce`: fresh random text without commas.
+    pub fn new(bind: Binding, nonce: str) -> Client { Client { bind: bind, nonce: nonce, first: "", expect: [] } }
+
+    /// The client's first message. PostgreSQL takes the user name from
+    /// the startup message, so it is empty here.
+    pub fn hello(ref self) -> str {
+        self.first = f"n=,r={self.nonce}";
+        self.bind.header() + self.first
+    }
+
+    /// The answer to the server's first message.
+    pub fn prove(ref self, password: str, msg: str) throws (PostgresError) -> str {
+        let bad = || auth("the server's SCRAM challenge is malformed");
+        let parts = msg.split(",").to_list();
+        if parts.len() < 3 { throw bad(); }
+        let nonce = parts[0].strip_prefix("r=") ?? { throw bad(); };
+        let salt64 = parts[1].strip_prefix("s=") ?? { throw bad(); };
+        let count = parts[2].strip_prefix("i=") ?? { throw bad(); };
+        // Ours, with something of the server's added.
+        if !nonce.starts_with(self.nonce) || nonce.len() == self.nonce.len() {
+            throw auth("the server's SCRAM challenge does not continue ours");
+        }
+        let salt = try base64::decode(salt64) catch _ { throw bad(); };
+        let rounds = try count.parse::<u32>() catch _ { throw bad(); };
+        if salt.is_empty() { throw bad(); }
+        if rounds < MIN_ROUNDS || rounds > MAX_ROUNDS {
+            throw auth(f"the server asks for {rounds} SCRAM rounds; between {MIN_ROUNDS} and {MAX_ROUNDS} are accepted (its `scram_iterations`)");
+        }
+        let sha = HashAlgorithm::Sha256;
+        using salted = try pbkdf2::derive(sha, prepared(password), salt, rounds, 32) catch _ { throw bad(); };
+        using client_key = Secret::new(Hmac::mac(sha, salted, "Client Key"));
+        let stored = sha.digest(client_key);
+        let cbind: List<u8> = self.bind.header().as_bytes().to_list();
+        if let Binding::EndPoint(h) = self.bind { cbind.extend(h); }
+        let last = f"c={base64::encode(cbind)},r={nonce}";
+        let signed = f"{self.first},{msg},{last}";
+        let sig = Hmac::mac(sha, stored, signed);
+        let proof: List<u8> = List::with_capacity(32);
+        for i in 0..32 { proof.push(client_key[i] ^ sig[i]); }
+        using server_key = Secret::new(Hmac::mac(sha, salted, "Server Key"));
+        self.expect = Hmac::mac(sha, server_key, signed);
+        f"{last},p={base64::encode(proof)}"
+    }
+
+    /// Check the server's last message: it proves the server knows the
+    /// password too.
+    pub fn check(self, msg: str) throws (PostgresError) {
+        if msg.starts_with("e=") { throw auth("the server refused the SCRAM exchange"); }
+        let v = (msg.split(",").next() ?? "").strip_prefix("v=") ?? { throw auth("the server's SCRAM answer is malformed"); };
+        let sig = try base64::decode(v) catch _ { throw auth("the server's SCRAM answer is malformed"); };
+        if self.expect.len() != 32 || !constant_time_eq(sig, self.expect) {
+            throw auth("the server could not prove that it knows the password: it is not the server the role was made on");
+        }
+    }
+}
+
+/// The password as SASLprep (RFC 4013) makes it, or as it is when that
+/// refuses it, as PostgreSQL does.
+fn prepared(p: str) -> str {
+    if p.as_bytes().iter().all(|c| 0x20 <= c < 0x7f) { return p; }
+    let out = StrBuf::new();
+    for c in p.chars() {
+        let n = c as u32;
+        // Mapped to a space, and to nothing (RFC 3454 C.1.2 and B.1).
+        if n == 0xa0 || n == 0x1680 || 0x2000 <= n <= 0x200b || n == 0x202f || n == 0x205f || n == 0x3000 {
+            out.push(' ');
+        } else if n == 0xad || n == 0x34f || n == 0x1806 || 0x180b <= n <= 0x180d || n == 0x200c || n == 0x200d || n == 0x2060 || 0xfe00 <= n <= 0xfe0f || n == 0xfeff {
+        } else {
+            out.push(c);
+        }
+    }
+    let s = out.to_str().normalize(Nfkc);
+    if s.is_empty() || s.chars().any(|c| c.is_control()) { return p; }
+    s
+}
+
+/// The `tls-server-end-point` hash of the certificate `der`; `none` when
+/// its signature has no hash of its own (Ed25519, RSA-PSS).
+pub(pkg) fn end_point(der: List<u8>) -> List<u8> | none {
+    // Certificate ::= SEQUENCE { tbs SEQUENCE, algorithm SEQUENCE { OID .. }, .. }
+    let (start, _) = tlv(der, 0, 0x30)?;
+    let (_, after) = tlv(der, start, 0x30)?;
+    let (alg, _) = tlv(der, after, 0x30)?;
+    let (from, to) = tlv(der, alg, 0x06)?;
+    let sha = match core::encoding::hex::encode(der[from:to]) {
+        // RSA and ECDSA with SHA-256; MD5 and SHA-1 count as SHA-256.
+        "2a864886f70d01010b" | "2a864886f70d010105" | "2a864886f70d010104" | "2a8648ce3d040302" | "2a8648ce3d0401" => HashAlgorithm::Sha256,
+        "2a864886f70d01010c" | "2a8648ce3d040303" => HashAlgorithm::Sha384,
+        "2a864886f70d01010d" | "2a8648ce3d040304" => HashAlgorithm::Sha512,
+        _ => return none,
+    };
+    sha.digest(der)
+}
+
+/// The content of the DER value at `at`, which has tag `tag`.
+fn tlv(b: List<u8>, at: usize, tag: u8) -> (usize, usize) | none {
+    if at + 2 > b.len() || b[at] != tag { return none; }
+    let n = b[at + 1] as usize;
+    let from = at + 2;
+    if n >= 0x80 {
+        let k = n - 0x80;
+        if k == 0 || k > 4 || from + k > b.len() { return none; }
+        n = 0;
+        for i in 0..k { n = n << 8 | b[from + i] as usize; }
+        from += k;
+    }
+    if n > b.len() - from { return none; }
+    (from, from + n)
+}

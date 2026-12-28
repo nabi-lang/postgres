@@ -1,0 +1,92 @@
+# Format, tests on Linux, macOS and Windows, wasm and against a server,
+# publish check.
+name: CI / Test the package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: DCO
+    uses: nabi-lang/.github/.github/workflows/reusable-dco.yml@v1.0.3
+
+  package:
+    name: Package
+    uses: nabi-lang/.github/.github/workflows/reusable-package.yml@v1.0.3
+
+  # The tests that need a server: queries, transactions, the pool, COPY,
+  # TLS. The password and the certificate live as long as the job.
+  server:
+    name: Test (PostgreSQL ${{ matrix.version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [14, 18]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nabi from the nabi.nabion pin
+        uses: nabi-lang/.github/actions/install-nabi@v1.0.3
+        with:
+          pin: nabi.nabion
+      - name: Start PostgreSQL with TLS
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -eu
+          d=$RUNNER_TEMP/pg
+          mkdir "$d"
+          cd "$d"
+          pw=$(openssl rand -hex 16)
+          echo "::add-mask::$pw"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=test CA" \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > ext
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out server.crt
+          # the image's postgres user
+          sudo chown 999 server.key
+          sudo chmod 600 server.key
+          POSTGRES_PASSWORD=$pw docker run -d --name pg -p 127.0.0.1:5432:5432 -v "$d:/tls:ro" \
+            -e POSTGRES_PASSWORD -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+            "postgres:$VERSION" -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key
+          for _ in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
+          echo "NABI_POSTGRES_URL=postgres://postgres:$pw@127.0.0.1/postgres?sslmode=disable" >> "$GITHUB_ENV"
+          echo "NABI_POSTGRES_TLS_URL=postgres://postgres:$pw@localhost/postgres?sslrootcert=$d/ca.pem" >> "$GITHUB_ENV"
+      - name: Run nabi test with the server
+        run: nabi test --include-ignored
+
+  # The one required check (rulesets/main.json): passes when every job
+  # passed or was skipped.
+  ci-gate:
+    name: CI gate
+    needs: [dco, package, server]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check the job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do
+            case $r in
+              success | skipped) ;;
+              *)
+                echo "::error::a gate job did not pass: $r"
+                exit 1
+                ;;
+            esac
+          done

@@ -1,0 +1,174 @@
+use sup::{config, fails, with};
+use pkg::{Connection, ErrorKind, Value};
+
+#[derive(pkg::Sql, Debug)]
+struct Item { id: i64; name: str; note: str | none; qty: i32 = 1; }
+
+#[test]
+#[ignore]
+fn rows() {
+    with(async |db: Connection| {
+        try await db.execute("CREATE TEMP TABLE items(id bigint GENERATED ALWAYS AS IDENTITY, name text NOT NULL, note text)");
+        assert_eq(try await db.execute("INSERT INTO items(name, note) VALUES ($1, $2), ($3, NULL)", ["pen", "blue", "ink"]), 2);
+        let xs = try await db.query_as::<Item>("SELECT * FROM items ORDER BY id");
+        assert(xs.len() == 2 && xs[0].note == "blue" && xs[1].name == "ink" && xs[1].note == none && xs[1].qty == 1);
+        assert(try await db.query_opt("SELECT 1 WHERE false") is none);
+        assert(try await db.query_value("SELECT 1 WHERE false") == Value::Null);
+        assert_eq(try await db.execute("UPDATE items SET note = name"), 2);
+        assert_eq(try await db.execute("DELETE FROM items WHERE id = $1", [1]), 1);
+        assert_eq(try await db.execute(""), 0);
+        assert((try await db.query("SELECT FROM items")).len() == 1);
+        assert((db.setting("server_version") ?? "") != "" && db.setting("client_encoding") == "UTF8");
+    });
+}
+
+#[test]
+#[ignore]
+fn errors_leave_it_usable() {
+    with(async |db: Connection| {
+        try await db.execute("CREATE TEMP TABLE t(id int PRIMARY KEY, n int CHECK (n > 0))");
+        let e = await fails(db.query("SELECT\n  nope FROM t"));
+        assert(e.kind() == ErrorKind::Error && e.code() == "42703" && e.offset() == 9 && f"{e}".contains(" at 2:3 "), f"{e}");
+        try await db.execute("INSERT INTO t VALUES (1, 1)");
+        let e = await fails(db.execute("INSERT INTO t VALUES ($1, $2)", [1, 1]));
+        assert(e.is_unique_violation() && e.constraint() == "t_pkey" && e.table() == "t" && e.detail().contains("(1)") && !f"{e:?}".contains("(1)"), f"{e:?}");
+        assert((await fails(db.execute("INSERT INTO t VALUES (2, 0)"))).kind() == ErrorKind::Constraint);
+        assert((await fails(db.query("SELECT 1 / $1::int", [0]))).kind() == ErrorKind::Data);
+        assert((await fails(db.query("SELECT 1; SELECT 2"))).kind() == ErrorKind::Error);
+        let e = await fails(db.query("SELECT $1::int, $2::int", [1]));
+        assert_eq(e.message(), "the statement takes 2 parameters, but 1 was given");
+        let e = await fails(db.query("SELECT $1::int", [true]));
+        assert(e.kind() == ErrorKind::Mismatch && e.message().contains("$1 is bool"));
+        // The same from the cache.
+        let e = await fails(db.query("SELECT $1::int", [true]));
+        assert(e.kind() == ErrorKind::Mismatch);
+        assert((await fails(db.query("CREATE TEMP TABLE u(x int)"))).message().contains("`execute`"));
+        assert((await fails(db.query_row("SELECT 1 WHERE false"))).message().contains("`query_opt`"));
+        assert((await fails(db.execute("COPY t FROM STDIN"))).message().contains("`copy_in`"));
+        assert((await fails(db.execute("COPY t TO STDOUT"))).message().contains("`copy_out`"));
+        assert((await fails(db.execute_batch("SELECT 1; COPY t FROM STDIN"))).message().contains("copy_in"));
+        assert((await fails(db.execute_batch("SELECT 1; SELEC 2"))).offset() == 10);
+        assert((await fails(db.query("SELECT 1\0"))).kind() == ErrorKind::Misuse);
+        assert(try await db.query_value("SELECT count(*) FROM t") == Value::Integer(1));
+        assert(try await db.query_value("SELECT 'x' || $1", [9]) == Value::Text("x9"));
+    });
+}
+
+#[test]
+#[ignore]
+fn statements() {
+    with(async |db: Connection| {
+        let s = try await db.prepare("SELECT $1::int + 1 AS n, 'x'::text AS t");
+        assert(s.columns() == ["n", "t"] && s.column_types() == ["integer", "text"] && s.parameter_types() == ["integer"]);
+        for i in 0..5 { assert(try await s.query_value([i]) == Value::Integer(i + 1)); }
+        let kept = "SELECT count(*) FROM pg_prepared_statements";
+        // Itself, and the one above.
+        assert(try await db.query_value(kept) == Value::Integer(2));
+        assert(try await db.query_value(kept) == Value::Integer(2));
+    });
+}
+
+#[test]
+#[ignore]
+fn a_small_cache_and_none() {
+    task::block_on(async {
+        for size in [0usize, 3] {
+            let c = config();
+            c.statement_cache = size;
+            let db = try! await Connection::connect_with(c);
+            for i in 0..20 { assert(try! await db.query_value(f"SELECT {i} + $1::int", [1]) == Value::Integer(i + 1)); }
+            let n = try! await db.query_value("SELECT count(*) FROM pg_prepared_statements WHERE name <> ''");
+            assert(n == Value::Integer(size as i64), f"{n}");
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn stale_statements() {
+    with(async |db: Connection| {
+        try await db.execute_batch("CREATE TEMP TABLE t(a int); INSERT INTO t VALUES (1)");
+        assert((try await db.query_row("SELECT * FROM t")).len() == 1);
+        // The table changes under the prepared statement.
+        try await db.execute("ALTER TABLE t ADD COLUMN b text DEFAULT 'x'");
+        assert((try await db.query_row("SELECT * FROM t")).columns() == ["a", "b"]);
+        try await db.execute_batch("DEALLOCATE ALL");
+        assert((try await db.query_row("SELECT * FROM t")).len() == 2);
+        // In a transaction the server has given up already: an error, and
+        // the next one works.
+        try await db.execute("ALTER TABLE t ADD COLUMN c int");
+        {
+            let _tx = try await db.begin();
+            assert((await fails(db.query("SELECT * FROM t"))).code() == "0A000");
+        }
+        assert((try await db.query_row("SELECT * FROM t")).len() == 3);
+    });
+}
+
+#[test]
+#[ignore]
+fn large() {
+    with(async |db: Connection| {
+        let s = "\u{e9}".repeat(3000000);
+        assert(try (try await db.query_row("SELECT $1::text", [s])).get::<str>(0) == s);
+        let rows = try await db.query("SELECT n, repeat('x', n % 50) FROM generate_series(1, 100000) AS n");
+        assert(rows.len() == 100000 && try rows[99999].get::<i64>(0) == 100000);
+        // 65535 parameters fit, as the protocol counts them.
+        let many: List<pkg::Param> = List::new();
+        let q = StrBuf::new();
+        q.push_str("SELECT count(*) FROM (VALUES ");
+        for i in 0..65535 {
+            many.push(i as i64);
+            q.push_str(f"{if i > 0 { "," } else { "" }}(${i + 1}::int)");
+        }
+        q.push_str(") AS v");
+        assert(try await db.query_value(q.to_str(), many) == Value::Integer(65535));
+    });
+    let c = config();
+    c.max_message = 100000;
+    task::block_on(async {
+        let db = try! await Connection::connect_with(c);
+        let e = await fails(db.query("SELECT repeat('x', 200000)"));
+        assert(e.kind() == ErrorKind::Protocol && e.message().contains("max_message") && !db.is_open(), f"{e}");
+        assert((await fails(db.query("SELECT 1"))).message() == "the connection is closed");
+    });
+}
+
+#[test]
+#[ignore]
+fn streams() {
+    with(async |db: Connection| {
+        let rows = try await db.stream("SELECT n FROM generate_series(1, $1::int) AS n", [1000], 7);
+        let e = await fails(db.query("SELECT 1"));
+        assert(e.message().contains("`stream`"), f"{e}");
+        let sum = 0;
+        while let r = try await rows.next() { sum += try r.get::<i64>("n"); }
+        assert_eq(sum, 500500);
+        assert(try await rows.next() is none);
+        {
+            // Left early, the connection is free again.
+            let rows = try await db.stream("SELECT n FROM generate_series(1, 1000000) AS n");
+            assert(try await rows.next() is pkg::Row);
+        }
+        assert(try await db.query_value("SELECT 5") == Value::Integer(5));
+        assert((try await (try await db.stream("SELECT 1 WHERE false")).collect_all()).is_empty());
+        // An error half way.
+        let rows = try await db.stream("SELECT 10 / (50 - n) FROM generate_series(1, 100) AS n", [], 20);
+        assert((await fails(rows.collect_all())).kind() == ErrorKind::Data);
+        assert(try await db.query_value("SELECT 6") == Value::Integer(6));
+    });
+}
+
+#[test]
+#[ignore]
+fn one_at_a_time() {
+    with(async |db: Connection| {
+        // Two calls at once on one connection: the second is told so.
+        let a = async || { try await db.query_value("SELECT pg_sleep(0.2)") };
+        let b = async || { await task::sleep(Duration::ms(50)); try await db.query_value("SELECT 1") };
+        let (x, y) = (task::spawn_local(async { await fails(b()) }), task::spawn_local(async { try await a() catch _ { Value::Null } }));
+        assert((await x).message().contains("one connection a task"));
+        _ = await y;
+        assert(try await db.query_value("SELECT 2") == Value::Integer(2));
+    });
+}

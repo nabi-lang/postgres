@@ -1,0 +1,62 @@
+//! `NABI_POSTGRES_TLS_URL`: a URL with `sslrootcert`, for a server with
+//! TLS that checks passwords with SCRAM, whose certificate names
+//! `localhost` and not `127.0.0.1`.
+
+use sup::fails;
+use pkg::{Config, Connection, ErrorKind, Tls, Value};
+
+fn config() -> Config {
+    let u = try std::env::var("NABI_POSTGRES_TLS_URL") catch _ { panic("set NABI_POSTGRES_TLS_URL to run the TLS tests"); };
+    try Config::parse(u) catch e { panic(f"{e}"); }
+}
+
+#[test]
+#[ignore]
+fn encrypted() {
+    task::block_on(async {
+        let db = try! await Connection::connect_with(config());
+        assert(try! await db.query_value("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") == Value::Bool(true));
+        assert(try! await db.query_value("SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()") == Value::Text("TLSv1.3"));
+        let s = "x".repeat(2000000);
+        assert(try! (try! await db.query_row("SELECT $1::text", [s])).get::<str>(0) == s);
+        {
+            let _tx = try! await db.begin();
+            try! await db.execute("CREATE TABLE never_there(x int)");
+        }
+        assert(try! await db.query_value("SELECT to_regclass('never_there') IS NULL") == Value::Bool(true));
+    });
+}
+
+#[test]
+#[ignore]
+fn certificates_are_checked() {
+    task::block_on(async {
+        // Not signed by anyone the system trusts.
+        let c = config();
+        c.root_certs = "";
+        let e = await fails(Connection::connect_with(c));
+        assert(e.kind() == ErrorKind::Tls, f"{e:?}");
+        // The right authority, but a name the certificate does not hold.
+        let c = config();
+        c.host = "127.0.0.1";
+        let e = await fails(Connection::connect_with(c));
+        assert(e.kind() == ErrorKind::Tls && !f"{e:?}".contains(c.password), f"{e:?}");
+        let c = config();
+        c.root_certs = "not a certificate";
+        assert((await fails(Connection::connect_with(c))).kind() == ErrorKind::Tls);
+    });
+}
+
+#[test]
+#[ignore]
+fn wrong_password() {
+    task::block_on(async {
+        for tls in [Tls::Verify, Tls::Plaintext] {
+            let c = config();
+            c.tls = tls;
+            c.password = f"wrong{std::random::range(0..1000000)}";
+            let e = await fails(Connection::connect_with(c));
+            assert(e.kind() == ErrorKind::Auth && e.code() == "28P01" && !f"{e:?}".contains(c.password), f"{e:?}");
+        }
+    });
+}

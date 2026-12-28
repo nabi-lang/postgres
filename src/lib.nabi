@@ -1,0 +1,80 @@
+//! A PostgreSQL client in Nabi, down to the wire protocol (version 3):
+//! nothing to install, no `libpq`.
+//!
+//! A `Connection` runs SQL with parameters bound, never spliced in; rows
+//! come back as `Row`s whose columns read as typed values through
+//! `FromSql`, or as your structs with `#[derive(Sql)]`. A `Transaction`
+//! rolls back unless committed, and a `Pool` shares connections between
+//! the tasks of a service. The API is that of the `sqlite` package,
+//! awaited.
+//!
+//! Connections are encrypted and the server's certificate is checked
+//! unless the URL says `sslmode=disable`. The TLS and cryptography are
+//! Nabi's own: experimental, and not audited.
+
+pub mod config;
+pub mod connection;
+pub mod copy;
+pub mod error;
+pub mod numeric;
+pub mod pool;
+pub mod row;
+pub mod rows;
+pub mod statement;
+pub mod transaction;
+pub mod value;
+
+mod codec;
+mod scram;
+mod session;
+mod wire;
+
+pub use config::{Config, Tls};
+pub use connection::{CancelToken, Connection, Isolation, TxOptions};
+pub use copy::{CopyIn, CopyOut};
+pub use error::{ErrorKind, PostgresError};
+pub use numeric::Numeric;
+pub use pool::{Pool, PoolOptions};
+pub use row::{Column, FromRow, Row};
+pub use rows::Rows;
+pub use statement::Statement;
+pub use transaction::Transaction;
+pub use value::{FromSql, Interval, Param, ToSql, Value};
+pub use wire::Notification;
+
+/// `#[derive(Sql)]`: `FromRow` for a struct with named fields. Each
+/// field reads the column of its name (any case) as its type; a column
+/// the row lacks takes the field's default (`f: T = expr`), else is an
+/// error. A NULL needs a `T | none` field.
+///
+/// ```nabi
+/// use postgres::{Row, Value};
+///
+/// #[derive(postgres::Sql)]
+/// struct User { id: i64; name: str; email: str | none; admin: bool = false; }
+///
+/// let r = Row::new(["ID", "name", "email"], [Value::Integer(1), Value::Text("ada"), Value::Null]);
+/// let u = try! r.to::<User>();
+/// assert(u.id == 1 && u.email == none && !u.admin);
+/// ```
+#[impl_derive(Sql)]
+pub @derive {
+    impl pkg::FromRow for @Self {
+        fn from_row(r: pkg::Row) throws (pkg::PostgresError) -> Self {
+            return @Self {
+                @for_fields {
+                    @apply_if(@field.has_default) {
+                        @field: if r.has(@field.name.as_str()) {
+                            try r.get::<@field.type>(@field.name.as_str())
+                        } else {
+                            @field.default
+                        },
+                    }
+                    @apply_if(!@field.has_default) {
+                        @field: try r.get::<@field.type>(@field.name.as_str()),
+                    }
+                }
+            };
+        }
+    }
+}

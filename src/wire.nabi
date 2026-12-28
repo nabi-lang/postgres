@@ -1,0 +1,513 @@
+//! `Link`: a socket to the server, the protocol's messages over it, and
+//! what is known of the session. `Connection`, `Rows` and the others
+//! share one.
+
+use pkg::codec::{Wire, u16_at, u32_at};
+use pkg::error::{kind_of, misuse, protocol};
+use pkg::{Config, ErrorKind, PostgresError, Tls};
+use core::channel::SendError;
+use core::future::TryAsyncFuture;
+use core::io::{IoError, IoErrorKind};
+use core::task::TimeoutError;
+use std::net::tls;
+use std::net::{Shutdown, TcpStream};
+
+/// Read at most this much at once.
+const CHUNK: usize = 16384;
+/// Before the login is done, no honest message is larger.
+const MAX_EARLY: usize = 65536;
+
+/// One message of the server: its tag and body.
+pub(pkg) struct Msg {
+    pub tag: u8;
+    pub body: List<u8>;
+}
+
+/// What a connection is in the middle of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(pkg) enum Phase {
+    /// Ready for the next statement.
+    Idle,
+    /// Waiting for an answer. Seen by a new call, it means that the call
+    /// before was abandoned, so the answers can no longer be told apart.
+    Busy,
+    /// `Rows` are being read a batch at a time.
+    Rows,
+    CopyIn,
+    CopyOut,
+}
+
+/// A statement the server keeps prepared.
+#[derive(Clone)]
+pub(pkg) struct Prepared {
+    /// `""` when the statement is not kept.
+    pub name: str;
+    pub params: FrozenList<u32>;
+    /// It answers with rows; then `cols` are their names and types.
+    pub rows: bool;
+    pub cols: FrozenList<(str, u32)>;
+}
+
+/// A message from `NOTIFY`.
+///
+/// ```nabi norun
+/// async fn wait(db: postgres::Connection) throws {
+///     try await db.listen("jobs");
+///     let n = try await db.notification() ?? { return; };
+///     println(f"{n.channel}: {n.payload}");
+/// }
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub struct Notification {
+    pub channel: str;
+    pub payload: str;
+    /// The server process that sent it.
+    pub pid: u32;
+}
+
+/// A server reports some fifteen.
+const MAX_SETTINGS: usize = 200;
+/// Notifications kept until they are read; older ones go first.
+const MAX_NOTES: usize = 10000;
+
+pub(pkg) enum Socket {
+    /// Not ours yet: a second handle on the socket whose TLS handshake is
+    /// under way.
+    Opening(TcpStream),
+    Tcp(TcpStream),
+    Tls(tls::Client),
+    Closed,
+}
+
+pub(pkg) struct Link {
+    pub sock: Socket;
+    pub inb: List<u8>;
+    pub at: usize;
+    pub out: List<u8>;
+    pub phase: Phase;
+    /// `I` outside a transaction, `T` in one, `E` in a failed one.
+    pub tx: u8;
+    /// The whole request is on its way: a cancel will be answered.
+    pub sent: bool;
+    /// The request still lacks its Sync, so no ready message will come.
+    pub half: bool;
+    /// ReadyForQuery messages that answer nothing anyone waits for.
+    pub owed: usize;
+    pub notes: Deque<Notification>;
+    pub settings: Dict<str, str>;
+    pub cache: Dict<str, Prepared>;
+    /// The cache's statements, least recently used first.
+    pub order: List<str>;
+    pub made: u64;
+    /// `SET`, `LISTEN` and the like were run: not for the next user of a
+    /// pooled connection.
+    pub touched: bool;
+    pub pid: u32;
+    pub key: List<u8>;
+    pub max: usize;
+    pub born: Instant;
+    pub used: Instant;
+}
+
+/// A `Link` its users share: a list of one, or none once closed.
+pub(pkg) type Shared = List<Link>;
+
+pub(pkg) fn io_err(e: IoError) -> PostgresError {
+    PostgresError { kind: if e.kind() == IoErrorKind::TimedOut { ErrorKind::Timeout } else { ErrorKind::Io }, msg: f"the connection failed: {e.message()}", fatal: true }
+}
+
+fn gone() -> PostgresError { PostgresError { kind: ErrorKind::Io, msg: "the server closed the connection", fatal: true } }
+
+pub(pkg) fn closed() -> PostgresError { misuse("the connection is closed") }
+
+impl Link {
+    pub fn new(sock: Socket, max: usize) -> Link {
+        Link {
+            sock: sock,
+            inb: List::new(),
+            at: 0,
+            out: List::new(),
+            phase: Phase::Idle,
+            tx: b'I',
+            sent: false,
+            half: false,
+            owed: 0,
+            notes: Deque::new(),
+            settings: Dict::new(),
+            cache: Dict::new(),
+            order: List::new(),
+            made: 0,
+            touched: false,
+            pid: 0,
+            key: List::new(),
+            max: max,
+            born: Instant::now(),
+            used: Instant::now(),
+        }
+    }
+}
+
+/// Connect `l` to the server, encrypted as `c` says.
+pub(pkg) async fn dial(l: Shared, c: Config) throws (PostgresError) {
+    let host = c.host;
+    let target = if host.contains(":") { f"[{host}]:{c.port}" } else { f"{host}:{c.port}" };
+    let s = try await std::net::tcp_connect_async(target) catch e: IoError {
+        throw PostgresError { kind: ErrorKind::Io, msg: f"cannot connect to {target}: {e.message()}", fatal: true };
+    };
+    _ = try? s.set_nodelay(true);
+    if c.tls == Tls::Plaintext {
+        l[0].sock = Socket::Tcp(s);
+        return;
+    }
+    // Up to Nabi 0.2.16 a handshake that is given up leaves its socket open
+    // for good. So it runs in a task of its own, which always ends: `kill`
+    // shuts the socket down through this second handle.
+    // WASI cannot make one: there the socket is left.
+    if let g: TcpStream = try? s.try_clone() { l[0].sock = Socket::Opening(g); }
+    let (tx, rx) = channel::<tls::Client | PostgresError>();
+    _ = task::spawn(async {
+        let r: tls::Client | PostgresError = try await secure(s, c, target) catch e: PostgresError { e };
+        try tx.send(r) catch SendError::Closed(x) {
+            if let left: tls::Client = x { _ = try? left.close(); }
+        };
+        0
+    });
+    let r = await rx.recv_async() ?? gone();
+    if let Socket::Opening(g) = l[0].sock { _ = try? g.close(); }
+    l[0].sock = Socket::Closed;
+    match r {
+        t: tls::Client => { l[0].sock = Socket::Tls(t); },
+        e: PostgresError => throw e,
+    }
+}
+
+/// Ask for TLS on `s` and shake hands. Closes `s` when that fails.
+async fn secure(s: TcpStream, c: Config, target: str) throws (PostgresError) -> tls::Client {
+    let cfg = try await agreed(s, c, target) catch e: PostgresError {
+        _ = try? s.close();
+        throw e;
+    };
+    try await tls::Client::with_config_async(s, c.host, cfg) catch e: tls::TlsError {
+        throw PostgresError { kind: ErrorKind::Tls, msg: f"no secure connection to {target}: {e.message()}", fatal: true };
+    }
+}
+
+/// Whether the server will speak TLS, and with what settings we do.
+async fn agreed(s: TcpStream, c: Config, target: str) throws (PostgresError) -> tls::ClientConfig {
+    // SSLRequest; the server answers with one byte.
+    let answer = try {
+        await s.write_all_async([0u8, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+        let b = [0u8];
+        // One byte and no more: what follows must come through TLS.
+        if await s.read_async(b) == 0 { 0u8 } else { b[0] }
+    } catch e: IoError { throw io_err(e); };
+    if answer != b'S' {
+        if answer == 0 { throw gone(); }
+        if answer != b'N' { throw protocol("the answer to the TLS request is neither yes nor no"); }
+        throw PostgresError {
+            kind: ErrorKind::Tls,
+            msg: f"the server at {target} does not offer TLS: turn it on there (`ssl = on`), or for a server on this machine connect with `sslmode=disable` (`tls: Tls::Plaintext`)",
+            fatal: true,
+        };
+    }
+    try {
+        let roots = if c.root_certs.is_empty() { tls::system_roots() } else { tls::Certificate::from_pem(c.root_certs) };
+        tls::ClientConfig { root_certs: roots, alpn_protocols: [b"postgresql".to_list()] }
+    } catch e: tls::TlsError {
+        throw PostgresError { kind: ErrorKind::Tls, msg: f"the certificates to trust cannot be read: {e.message()}", fatal: true };
+    }
+}
+
+pub(pkg) fn put_u16(o: List<u8>, n: u16) { o.extend(n.to_be_bytes()); }
+pub(pkg) fn put_u32(o: List<u8>, n: u32) { o.extend(n.to_be_bytes()); }
+
+/// `s` and its NUL. `s` holds none (checked where it came in).
+pub(pkg) fn put_str(o: List<u8>, s: str) {
+    o.extend(s.as_bytes());
+    o.push(0);
+}
+
+/// Append a message with tag `tag` whose body `f` writes.
+pub(pkg) fn put_msg(o: List<u8>, tag: u8, f: fn(List<u8>)) throws (PostgresError) {
+    if tag != 0 { o.push(tag); }
+    let at = o.len();
+    put_u32(o, 0);
+    f(o);
+    let n = o.len() - at;
+    if n > 0x3fffffff { throw PostgresError::new(ErrorKind::Range, "the statement and its parameters take more than 1 GiB, the most PostgreSQL accepts"); }
+    for (i, b) in (n as u32).to_be_bytes().iter().enumerate() { o[at + i] = b; }
+}
+
+/// Bind the unnamed portal to statement `name`.
+pub(pkg) fn put_bind(o: List<u8>, name: str, ps: List<Wire>, formats: List<u16>) throws (PostgresError) {
+    try put_msg(o, b'B', |o| {
+        put_str(o, "");
+        put_str(o, name);
+        put_u16(o, ps.len() as u16);
+        for p in ps { put_u16(o, p?.0 ?? 0); }
+        put_u16(o, ps.len() as u16);
+        for p in ps {
+            match p {
+                (_, b) => {
+                    put_u32(o, b.len() as u32);
+                    o.extend(b);
+                },
+                none => put_u32(o, 0xffffffff),
+            }
+        }
+        put_u16(o, formats.len() as u16);
+        for f in formats { put_u16(o, f); }
+    });
+}
+
+/// Send what is in `out`.
+pub(pkg) async fn flush(l: Shared) throws (PostgresError) {
+    if l.is_empty() { throw closed(); }
+    let b = l[0].out;
+    l[0].out = List::new();
+    l[0].sent = false;
+    match l[0].sock {
+        Socket::Tcp(s) => try await s.write_all_async(b) catch e: IoError { throw io_err(e); },
+        Socket::Tls(s) => try await s.write_all_async(b) catch e: IoError { throw io_err(e); },
+        _ => throw closed(),
+    }
+    l[0].sent = true;
+}
+
+/// Read more into `inb`.
+async fn fill(l: Shared) throws (PostgresError) {
+    let buf = List::filled(CHUNK, 0u8);
+    let n = match l[0].sock {
+        Socket::Tcp(s) => try await s.read_async(buf) catch e: IoError { throw io_err(e); },
+        Socket::Tls(s) => try await s.read_async(buf) catch e: IoError { throw io_err(e); },
+        _ => throw closed(),
+    };
+    if n == 0 { throw gone(); }
+    let at = l[0].at;
+    if at > 0 {
+        l[0].inb = l[0].inb[at:].to_list();
+        l[0].at = 0;
+    }
+    l[0].inb.extend(buf[0:n]);
+}
+
+/// The next message, whatever it is.
+pub(pkg) async fn next_raw(l: Shared, early: bool = false) throws (PostgresError) -> Msg {
+    let need = 5usize;
+    while l[0].inb.len() - l[0].at < need { try await fill(l); }
+    let b = l[0].inb;
+    let at = l[0].at;
+    let tag = b[at];
+    let n = u32_at(b[at + 1:at + 5], 0) as usize;
+    if n < 4 { throw protocol("a message with an impossible length"); }
+    let max = if early { MAX_EARLY } else { l[0].max };
+    if n > max {
+        throw PostgresError { kind: ErrorKind::Protocol, msg: f"the server sent a message of {n} bytes; at most {max} are accepted (`Config.max_message`)", fatal: true };
+    }
+    need = 1 + n;
+    while l[0].inb.len() - l[0].at < need { try await fill(l); }
+    let from = l[0].at;
+    let body = l[0].inb[from + 5:from + need].to_list();
+    l[0].at = from + need;
+    Msg { tag: tag, body: body }
+}
+
+/// The next message that answers a request: notifications are put aside,
+/// settings noted, notices dropped.
+pub(pkg) async fn next(l: Shared) throws (PostgresError) -> Msg {
+    loop {
+        let m = try await next_raw(l);
+        if !(try aside(l, m)) { return m; }
+    }
+}
+
+/// Take in a message the server may send at any time; `false` for others.
+pub(pkg) fn aside(l: Shared, m: Msg) throws (PostgresError) -> bool {
+    match m.tag {
+        b'N' => true,
+        b'S' => {
+            let r = Reader::new(m.body);
+            let name = try r.text();
+            let v = try r.text();
+            if l[0].settings.len() < MAX_SETTINGS || name in l[0].settings { l[0].settings[name] = v; }
+            true
+        },
+        b'A' => {
+            let r = Reader::new(m.body);
+            let pid = try r.u32();
+            let n = Notification { pid: pid, channel: try r.text(), payload: try r.text() };
+            if l[0].notes.len() >= MAX_NOTES { _ = l[0].notes.pop_front(); }
+            l[0].notes.push_back(n);
+            true
+        },
+        _ => false,
+    }
+}
+
+/// ReadyForQuery: the server waits for the next request.
+pub(pkg) fn ready(l: Shared, m: Msg) throws (PostgresError) {
+    if m.body.len() != 1 || !(m.body[0] == b'I' || m.body[0] == b'T' || m.body[0] == b'E') { throw protocol("a malformed ready message"); }
+    l[0].tx = m.body[0];
+    l[0].phase = Phase::Idle;
+    l[0].used = Instant::now();
+}
+
+/// Skip everything up to the next ReadyForQuery. A COPY the server
+/// waits for in the meantime is refused.
+pub(pkg) async fn skip(l: Shared) throws (PostgresError) {
+    loop {
+        let m = try await next(l);
+        match m.tag {
+            b'Z' => {
+                try ready(l, m);
+                return;
+            },
+            b'G' | b'W' => {
+                try put_msg(l[0].out, b'f', |o| put_str(o, "not expected"));
+                try await flush(l);
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Begin a request: the link must be open and idle, and answers owed to
+/// earlier ones are skipped.
+pub(pkg) async fn begin(l: Shared) throws (PostgresError) {
+    if l.is_empty() || l[0].sock is Socket::Closed { throw closed(); }
+    match l[0].phase {
+        Phase::Idle => {},
+        Phase::Busy => throw misuse("another call on this connection has not finished, or was abandoned half way: use one connection a task (a `Pool`), and connect again after a cancelled call"),
+        Phase::Rows => throw misuse("rows of an earlier `stream` are still being read: read them to the end or drop them first"),
+        Phase::CopyIn | Phase::CopyOut => throw misuse("a COPY is still going on: finish it first"),
+    }
+    l[0].phase = Phase::Busy;
+    l[0].sent = false;
+    while l[0].owed > 0 {
+        try await skip(l);
+        l[0].owed -= 1;
+        l[0].phase = Phase::Busy;
+    }
+}
+
+/// Whether something came on an idle link, its end included: an idle
+/// server is silent. Never waits. Unknown under TLS, so `false`.
+pub(pkg) async fn stirred(l: Shared) -> bool {
+    match l[0].sock {
+        Socket::Tcp(s) => {
+            let look = async || {
+                let b = [0u8];
+                try { _ = await s.peek_async(b); } catch _ {};
+            };
+            try { await task::within(Duration::ZERO, look()); true } catch _: TimeoutError { false }
+        },
+        _ => false,
+    }
+}
+
+/// Close the socket now.
+pub(pkg) fn kill(l: Shared) {
+    if l.is_empty() { return; }
+    match l[0].sock {
+        Socket::Tcp(s) | Socket::Opening(s) => {
+            _ = try? s.shutdown(Shutdown::Both);
+            _ = try? s.close();
+        },
+        Socket::Tls(s) => { _ = try? s.close(); },
+        Socket::Closed => {},
+    }
+    l[0].sock = Socket::Closed;
+}
+
+/// Send `b` at once from code that cannot wait (a drop): it is short, and
+/// the server reads. `false` when it did not go out.
+pub(pkg) fn send_now(l: Shared, b: List<u8>) -> bool {
+    try {
+        match l[0].sock {
+            Socket::Tcp(s) => s.write_all(b),
+            Socket::Tls(s) => s.write_all(b),
+            _ => return false,
+        }
+        true
+    } catch _ { false }
+}
+
+async fn kept<T>(f: TryAsyncFuture<T, PostgresError>) -> Result<T, PostgresError> {
+    try Result::Ok(await f) catch e: PostgresError { Result::Err(e) }
+}
+
+/// `f`'s result, or `TimeoutError` when `d` passes first; `f` is then
+/// dropped where it stands.
+pub(pkg) async fn within<T>(d: Duration, f: TryAsyncFuture<T, PostgresError>) throws (PostgresError | TimeoutError) -> T {
+    match try await task::within(d, kept(f)) {
+        Result::Ok(v) => v,
+        Result::Err(e) => throw e,
+    }
+}
+
+/// Fields of a message body. Reading past the end is an error.
+pub(pkg) struct Reader {
+    b: List<u8>;
+    at: usize;
+}
+
+impl Reader {
+    pub fn new(b: List<u8>) -> Reader { Reader { b: b, at: 0 } }
+
+    pub fn left(self) -> usize { self.b.len() - self.at }
+
+    pub fn bytes(ref self, n: usize) throws (PostgresError) -> Slice<u8> {
+        if n > self.left() { throw protocol("a message shorter than it says"); }
+        self.at += n;
+        self.b[self.at - n:self.at]
+    }
+
+    /// Everything left.
+    pub fn rest(ref self) -> Slice<u8> {
+        let from = self.at;
+        self.at = self.b.len();
+        self.b[from:]
+    }
+
+    pub fn u8(ref self) throws (PostgresError) -> u8 { (try self.bytes(1))[0] }
+    pub fn u16(ref self) throws (PostgresError) -> u16 { u16_at(try self.bytes(2), 0) }
+    pub fn u32(ref self) throws (PostgresError) -> u32 { u32_at(try self.bytes(4), 0) }
+
+    /// Text up to its NUL.
+    pub fn text(ref self) throws (PostgresError) -> str {
+        let n = self.b[self.at:].iter().position(|c| c == 0) ?? { throw protocol("a text without an end"); };
+        let s = try str::from_utf8(try self.bytes(n)) catch _: core::str::Utf8Error { throw protocol("a text that is not UTF-8"); };
+        self.at += 1;
+        s
+    }
+}
+
+/// An ErrorResponse.
+pub(pkg) fn server_error(b: List<u8>, sql: str) throws (PostgresError) -> PostgresError {
+    let e = PostgresError::new(ErrorKind::Error, "the server reported an error");
+    let r = Reader::new(b);
+    let routine = "";
+    while r.left() > 0 {
+        let k = try r.u8();
+        if k == 0 { break; }
+        let v = try r.text();
+        match k {
+            b'C' => e.code = v,
+            b'M' => e.msg = v,
+            b'D' => e.detail = v,
+            b'H' => e.hint = v,
+            b'n' => e.constraint = v,
+            b't' => e.table = v,
+            b'c' => e.column = v,
+            b'R' => routine = v,
+            b'P' => e.at = try? v.parse::<usize>() ?? 0,
+            // The severity in English, whatever the server's language.
+            b'V' => e.fatal = v == "FATAL" || v == "PANIC",
+            _ => {},
+        }
+    }
+    e.kind = kind_of(e.code);
+    e.stale = e.code == "26000" || e.code == "0A000" && routine == "RevalidateCachedQuery";
+    e.sql = sql;
+    e
+}

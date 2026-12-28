@@ -1,0 +1,381 @@
+//! Logging in, and running statements over a `Link`.
+
+use pkg::codec::{Wire, decode, encode, format_of};
+use pkg::error::{misuse, protocol};
+use pkg::scram::{Binding, Client, PLAIN, PLUS, end_point};
+use pkg::value::param_value;
+use pkg::wire::{Link, Msg, Phase, Prepared, Reader, Shared, Socket, aside, begin, closed, dial, flush, kill, next, next_raw, put_bind, put_msg, put_str, put_u32, ready, server_error, skip};
+use pkg::{Config, ErrorKind, Param, PostgresError, Row, Tls};
+use core::encoding::base64;
+use std::random;
+
+fn auth(msg: str) -> PostgresError { PostgresError { kind: ErrorKind::Auth, msg: msg, fatal: true } }
+
+/// Introduce ourselves as `c` says and answer the server until it is
+/// ready for a statement.
+pub(pkg) async fn login(l: Shared, c: Config) throws (PostgresError) {
+    try put_msg(l[0].out, 0, |o| {
+        put_u32(o, 196608);
+        for (k, v) in [("user", c.user), ("database", if c.database.is_empty() { c.user } else { c.database }), ("application_name", c.application_name), ("client_encoding", "UTF8")] {
+            if v.is_empty() { continue; }
+            put_str(o, k);
+            put_str(o, v);
+        }
+        o.push(0);
+    });
+    try await flush(l);
+    let known = false;
+    let scram: Client | none = none;
+    let proven = true;
+    loop {
+        let m = try await next_raw(l, true);
+        if try aside(l, m) { continue; }
+        match m.tag {
+            b'R' => {
+                let r = Reader::new(m.body);
+                match try r.u32() {
+                    0 => {
+                        // Not before the server has shown it knows the password.
+                        if !proven { throw auth("the server let us in before it finished the SCRAM exchange: it may not be the real one"); }
+                        known = true;
+                    },
+                    3 => {
+                        if c.tls == Tls::Plaintext || !c.allow_password_in_clear {
+                            throw auth("the server asks for the password itself: use `scram-sha-256` in its pg_hba.conf, or, if it must be so, connect with TLS and set `Config.allow_password_in_clear`");
+                        }
+                        try need(c);
+                        try answer(l, c.password.as_bytes().to_list() + [0u8]);
+                        try await flush(l);
+                    },
+                    5 => throw auth("the server asks for an MD5 hash of the password, which is not safe: set `password_encryption = 'scram-sha-256'` there, set the role's password again, and use `scram-sha-256` in pg_hba.conf"),
+                    10 => {
+                        if scram is Client { throw protocol("a second SCRAM offer"); }
+                        try need(c);
+                        let offers: List<str> = List::new();
+                        while r.left() > 1 { offers.push(try r.text()); }
+                        let (mech, bind) = try choose(l, offers);
+                        let s = Client::new(bind, base64::encode(random::bytes(18)));
+                        let first = s.hello().as_bytes().to_list();
+                        try put_msg(l[0].out, b'p', |o| {
+                            put_str(o, mech);
+                            put_u32(o, first.len() as u32);
+                            o.extend(first);
+                        });
+                        try await flush(l);
+                        scram = s;
+                        proven = false;
+                    },
+                    11 => {
+                        let s = scram ?? { throw protocol("a SCRAM challenge nobody asked for"); };
+                        let text = try utf8(r.rest());
+                        try answer(l, (try s.prove(c.password, text)).as_bytes().to_list());
+                        try await flush(l);
+                        scram = s;
+                    },
+                    12 => {
+                        let s = scram ?? { throw protocol("a SCRAM answer nobody asked for"); };
+                        try s.check(try utf8(r.rest()));
+                        proven = true;
+                    },
+                    n => throw auth(f"the server asks for a kind of login this package does not have (request {n}: Kerberos, SSPI or OAuth); use `scram-sha-256`"),
+                }
+            },
+            b'K' => {
+                let r = Reader::new(m.body);
+                l[0].pid = try r.u32();
+                l[0].key = r.rest().to_list();
+            },
+            b'E' => {
+                let e = try server_error(m.body, "");
+                e.fatal = true;
+                throw e;
+            },
+            b'Z' => {
+                if !known { throw protocol("ready before the login"); }
+                try ready(l, m);
+                return;
+            },
+            t => throw protocol(f"message {t} while logging in"),
+        }
+    }
+}
+
+fn need(c: Config) throws (PostgresError) {
+    if c.password.is_empty() { throw auth("the server asks for a password and none is given: set `Config.password`, or write it in the URL"); }
+}
+
+fn answer(l: Shared, b: List<u8>) throws (PostgresError) { try put_msg(l[0].out, b'p', |o| o.extend(b)); }
+
+fn utf8(b: Slice<u8>) throws (PostgresError) -> str { try str::from_utf8(b) catch _ { throw protocol("a login message that is not UTF-8"); } }
+
+/// The strongest exchange both sides have.
+fn choose(l: Shared, offers: List<str>) throws (PostgresError) -> (str, Binding) {
+    let hash: List<u8> | none = match l[0].sock {
+        Socket::Tls(s) => match s.peer_certificates().first() {
+            cert: std::net::tls::Certificate => end_point(cert.to_der()),
+            none => none,
+        },
+        _ => none,
+    };
+    if hash is List<u8> && PLUS in offers { return (PLUS, Binding::EndPoint(hash)); }
+    if PLAIN !in offers { throw auth(f"the server offers no login this package has: {offers:?}; use `scram-sha-256`"); }
+    (PLAIN, if hash is List<u8> { Binding::NotOffered } else { Binding::None })
+}
+
+/// Tell the server to stop what process `pid` runs. It answers by
+/// closing the connection.
+pub(pkg) async fn cancel(c: Config, pid: u32, key: List<u8>) throws (PostgresError) {
+    let l: Shared = [Link::new(Socket::Closed, 1024)];
+    try await dial(l, c);
+    try {
+        put_msg(l[0].out, 0, |o| {
+            put_u32(o, 80877102);
+            put_u32(o, pid);
+            o.extend(key);
+        });
+        await flush(l);
+        _ = await next_raw(l, true);
+    } catch _ {} finally { kill(l); };
+}
+
+/// Rows a statement gave, and how many it touched.
+pub(pkg) struct Outcome {
+    pub rows: List<Row>;
+    pub count: u64;
+}
+
+/// The statement for `sql`, prepared now or before. `true`: it was made
+/// just now, and the server still waits for a Sync.
+pub(pkg) async fn prepare(l: Shared, sql: str, cap: usize) throws (PostgresError) -> (Prepared, bool) {
+    if let p: Prepared = l[0].cache.get(sql) {
+        let i = l[0].order.iter().position(|s| s == sql);
+        if let at: usize = i { _ = l[0].order.remove(at); }
+        l[0].order.push(sql);
+        return (p, false);
+    }
+    if sql.contains("\0") { throw idle(l, misuse("the SQL holds a NUL character")); }
+    let o = l[0].out;
+    if cap > 0 && l[0].order.len() >= cap {
+        let old = l[0].order.remove(0);
+        if let p: Prepared = l[0].cache.remove(old) { try put_msg(o, b'C', |o| { o.push(b'S'); put_str(o, p.name); }); }
+    }
+    let name = "";
+    if cap > 0 {
+        l[0].made += 1;
+        name = f"s{l[0].made}";
+    }
+    try put_msg(o, b'P', |o| { put_str(o, name); put_str(o, sql); pkg::wire::put_u16(o, 0); });
+    try put_msg(o, b'D', |o| { o.push(b'S'); put_str(o, name); });
+    try put_msg(o, b'H', |_| {});
+    l[0].half = true;
+    try await flush(l);
+    let params: List<u32> = List::new();
+    let cols: List<(str, u32)> = List::new();
+    let rows = false;
+    loop {
+        let m = try await next(l);
+        match m.tag {
+            b'1' | b'3' => {},
+            b't' => {
+                let r = Reader::new(m.body);
+                for _ in 0..try r.u16() { params.push(try r.u32()); }
+            },
+            b'T' => {
+                rows = true;
+                let r = Reader::new(m.body);
+                for _ in 0..try r.u16() {
+                    let col = try r.text();
+                    _ = try r.bytes(6);
+                    cols.push((col, try r.u32()));
+                    _ = try r.bytes(8);
+                }
+                break;
+            },
+            b'n' => break,
+            b'E' => {
+                let e = try server_error(m.body, sql);
+                if e.fatal { throw e; }
+                try await sync(l);
+                throw e;
+            },
+            t => throw protocol(f"message {t} while preparing"),
+        }
+    }
+    let p = Prepared { name: name, params: params.freeze(), rows: rows, cols: cols.freeze() };
+    if cap > 0 {
+        l[0].cache[sql] = p;
+        l[0].order.push(sql);
+    }
+    (p, true)
+}
+
+/// End a request early: Sync, then everything up to ready.
+pub(pkg) async fn sync(l: Shared) throws (PostgresError) {
+    try put_msg(l[0].out, b'S', |_| {});
+    l[0].half = false;
+    try await flush(l);
+    try await skip(l);
+}
+
+/// `e`, with the link free again: nothing was sent for it.
+fn idle(l: Shared, e: PostgresError) -> PostgresError {
+    l[0].out.clear();
+    l[0].phase = Phase::Idle;
+    e
+}
+
+/// Prepare `sql` and bind `ps`, ready to be executed. `want`: it must
+/// give rows.
+pub(pkg) async fn bound(l: Shared, sql: str, ps: List<Param>, cap: usize, want: bool) throws (PostgresError) -> Prepared {
+    let (p, open) = try await prepare(l, sql, cap);
+    try {
+        if want && !p.rows { throw misuse("the statement gives no rows; run it with `execute`"); }
+        let n = p.params.len();
+        if ps.len() != n {
+            let takes = if n == 1 { "1 parameter" } else { f"{n} parameters" };
+            let given = if ps.len() == 1 { "1 was given" } else { f"{ps.len()} were given" };
+            throw PostgresError::new(ErrorKind::Range, f"the statement takes {takes}, but {given}");
+        }
+        let wires: List<Wire> = List::with_capacity(n);
+        for i in 0..n { wires.push(encode(param_value(ps[i]), p.params[i], i + 1)); }
+        put_bind(l[0].out, p.name, wires, p.cols.iter().map(|c| format_of(c.1)).collect::<List<u16>>());
+    } catch e: PostgresError {
+        l[0].out.clear();
+        if open { try await sync(l); } else { l[0].phase = Phase::Idle; }
+        e.sql = sql;
+        throw e;
+    };
+    p
+}
+
+/// One DataRow.
+pub(pkg) fn row_of(p: Prepared, names: List<str>, b: List<u8>) throws (PostgresError) -> Row {
+    let r = Reader::new(b);
+    let n = try r.u16() as usize;
+    if n != p.cols.len() { throw protocol("a row with another number of columns than it said"); }
+    let vals: List<pkg::Value> = List::with_capacity(n);
+    for i in 0..n {
+        let len = try r.u32();
+        if len == 0xffffffff {
+            vals.push(pkg::Value::Null);
+        } else {
+            vals.push(try decode(p.cols[i].1, try r.bytes(len as usize)));
+        }
+    }
+    if r.left() != 0 { throw protocol("a row longer than its columns"); }
+    Row::new(names, vals)
+}
+
+/// Run `sql` with `ps` to its end.
+pub(pkg) async fn run(l: Shared, sql: str, ps: List<Param>, cap: usize, want: bool) throws (PostgresError) -> Outcome {
+    try await begin(l);
+    let fresh = l[0].tx == b'I';
+    let kept = sql in l[0].cache;
+    try await once(l, sql, ps, cap, want) catch e: PostgresError {
+        if !e.stale || !kept { throw e; }
+        // The table changed, or the statement was deallocated.
+        forget(l, sql);
+        // Nothing was run yet; inside a transaction it has failed.
+        if !fresh { throw e; }
+        try await begin(l);
+        try await once(l, sql, ps, cap, want)
+    }
+}
+
+fn forget(l: Shared, sql: str) {
+    _ = l[0].cache.remove(sql);
+    let i = l[0].order.iter().position(|s| s == sql);
+    if let at: usize = i { _ = l[0].order.remove(at); }
+}
+
+async fn once(l: Shared, sql: str, ps: List<Param>, cap: usize, want: bool) throws (PostgresError) -> Outcome {
+    let p = try await bound(l, sql, ps, cap, want);
+    let o = l[0].out;
+    // The unnamed portal, all its rows.
+    try put_msg(o, b'E', |o| { put_str(o, ""); put_u32(o, 0); });
+    try put_msg(o, b'S', |_| {});
+    l[0].half = false;
+    try await flush(l);
+    let names = p.cols.iter().map(|c| c.0).collect::<List<str>>();
+    let out = Outcome { rows: List::new(), count: 0 };
+    let failed: PostgresError | none = none;
+    loop {
+        let m = try await next(l);
+        match m.tag {
+            b'2' | b'I' | b'd' | b'c' => {},
+            b'D' => out.rows.push(try row_of(p, names, m.body)),
+            b'C' => out.count = try done(l, m),
+            b'E' => {
+                failed = try server_error(m.body, sql);
+                if failed?.fatal ?? false { throw failed ?? closed(); }
+            },
+            b'G' => {
+                try put_msg(l[0].out, b'f', |o| put_str(o, "not expected"));
+                try put_msg(l[0].out, b'S', |_| {});
+                try await flush(l);
+                failed = misuse("the statement is a COPY FROM STDIN: run it with `copy_in`");
+                // The COPY swallowed the Sync sent with it.
+                try await skip(l);
+                break;
+            },
+            b'H' => failed = misuse("the statement is a COPY TO STDOUT: run it with `copy_out`"),
+            b'Z' => {
+                try ready(l, m);
+                break;
+            },
+            t => throw protocol(f"message {t} as a result"),
+        }
+    }
+    if let e: PostgresError = failed { throw e; }
+    out
+}
+
+/// A CommandComplete: the number at its end, 0 when it has none.
+pub(pkg) fn done(l: Shared, m: Msg) throws (PostgresError) -> u64 {
+    let r = Reader::new(m.body);
+    let tag = try r.text();
+    if tag == "SET" || tag == "RESET" || tag == "LISTEN" { l[0].touched = true; }
+    match tag.rfind(" ") {
+        i: usize => try? tag[i + 1:].parse::<u64>() ?? 0,
+        none => 0,
+    }
+}
+
+/// Run the statements of `sql`, which take no parameters; the tag of the
+/// last one.
+pub(pkg) async fn simple(l: Shared, sql: str) throws (PostgresError) -> str {
+    try await begin(l);
+    if sql.contains("\0") { throw idle(l, misuse("the SQL holds a NUL character")); }
+    try put_msg(l[0].out, b'Q', |o| put_str(o, sql));
+    l[0].half = false;
+    try await flush(l);
+    let tag = "";
+    let failed: PostgresError | none = none;
+    loop {
+        let m = try await next(l);
+        match m.tag {
+            b'C' => {
+                _ = try done(l, m);
+                let r = Reader::new(m.body);
+                tag = try r.text();
+            },
+            b'T' | b'D' | b'I' | b'd' | b'c' | b'H' => {},
+            b'G' => {
+                try put_msg(l[0].out, b'f', |o| put_str(o, "use copy_in"));
+                try await flush(l);
+            },
+            b'E' => {
+                let e = try server_error(m.body, sql);
+                if e.fatal { throw e; }
+                failed = e;
+            },
+            b'Z' => {
+                try ready(l, m);
+                break;
+            },
+            t => throw protocol(f"message {t} as a result"),
+        }
+    }
+    if let e: PostgresError = failed { throw e; }
+    tag
+}

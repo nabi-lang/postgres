@@ -1,0 +1,36 @@
+use sup::{fails, tag, url, with};
+use pkg::{Connection, ErrorKind};
+
+#[test]
+#[ignore]
+fn listen_and_notify() {
+    with(async |a: Connection| {
+        let b = try await Connection::connect(url());
+        // A name that would end its quotes.
+        let ch = f"we\"ird; DROP {tag()}";
+        try await a.listen(ch);
+        assert(try await a.notification(Duration::ms(50)) is none);
+        try await b.notify(ch, "one");
+        let n = try await a.notification(Duration::secs(5)) ?? panic("nothing came");
+        assert(n.channel == ch && n.payload == "one");
+        // One that comes while a statement runs is kept.
+        try await b.notify(ch, "two");
+        try await a.execute("SELECT pg_sleep(0.05)");
+        try await b.notify(ch, "three");
+        let l = [try await a.notification(Duration::secs(5)), try await a.notification(Duration::secs(5))].map(|n| n?.payload ?? "-").to_list();
+        assert(l == ["two", "three"], f"{l:?}");
+        // Given up half way, the wait can be taken up again.
+        let t = task::spawn_local(async { await task::sleep(Duration::ms(150)); try! await b.notify(ch, "four"); });
+        let got = "";
+        for _ in 0..200 {
+            if let n: pkg::Notification = try await a.notification(Duration::ms(5)) { got = n.payload; break; }
+        }
+        assert_eq(got, "four");
+        await t;
+        try await a.unlisten(ch);
+        for bad in ["", "x\0", "x".repeat(64)] { assert((await fails(a.listen(bad))).kind() == ErrorKind::Misuse); }
+        let tx = try await a.begin();
+        assert(try await a.notification(Duration::ms(10)) is none);
+        try await tx.rollback();
+    });
+}

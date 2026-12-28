@@ -1,0 +1,71 @@
+use sup::{config, fails, with};
+use pkg::{Connection, ErrorKind, Value};
+
+#[test]
+#[ignore]
+fn from_another_task() {
+    with(async |db: Connection| {
+        let stop = db.cancel_token();
+        assert_eq(f"{stop:?}", "CancelToken { .. }");
+        let over = Atomic::new(false);
+        // One that comes before the statement began does nothing.
+        let t = task::spawn(async {
+            while !over.load() {
+                await task::sleep(Duration::ms(100));
+                try! await stop.cancel();
+            }
+        });
+        let began = Instant::now();
+        let e = await fails(db.execute("SELECT pg_sleep(20)"));
+        assert(e.kind() == ErrorKind::Interrupt && began.elapsed() < Duration::secs(5), f"{e:?}");
+        over.store(true);
+        await t;
+        _ = try? await db.query("SELECT 1");      // the last cancel may hit this one
+        assert(try await db.query_value("SELECT 1") == Value::Integer(1));
+    });
+}
+
+#[test]
+#[ignore]
+fn timeouts() {
+    let c = config();
+    c.query_timeout = Duration::ms(200);
+    task::block_on(async {
+        let db = try! await Connection::connect_with(c);
+        for sql in ["SELECT pg_sleep(20)", "SELECT pg_sleep($1::int * 20)"] {
+            let began = Instant::now();
+            let e = await fails(db.query(sql, if sql.contains("$1") { [1] } else { [] }));
+            assert(e.kind() == ErrorKind::Timeout && began.elapsed() < Duration::secs(5), f"{e:?}");
+            // Cancelled on the server, and the connection goes on.
+            assert(db.is_open() && try! await db.query_value("SELECT 1") == Value::Integer(1));
+        }
+        let e = await fails(db.execute_batch("SELECT pg_sleep(20)"));
+        assert(e.kind() == ErrorKind::Timeout && db.is_open());
+        let tx = try! await db.begin();
+        assert((await fails(db.query("SELECT pg_sleep(20)"))).kind() == ErrorKind::Timeout);
+        assert(!db.is_autocommit());
+        try! await tx.rollback();
+        // Rows that come slowly.
+        let rows = try! await db.stream("SELECT n, pg_sleep(0.03) FROM generate_series(1, 1000) AS n", [], 2);
+        assert(try! await rows.next() is pkg::Row);
+        // A batch that takes longer than the limit.
+        let slow = await fails(db.stream("SELECT 1"));
+        assert(slow.kind() == ErrorKind::Misuse);
+    });
+}
+
+#[test]
+#[ignore]
+fn nobody_there() {
+    task::block_on(async {
+        let l = try! std::net::tcp_listen("127.0.0.1:0");
+        let c = config();
+        c.port = (try! l.local_addr()).port();
+        c.connect_timeout = Duration::ms(200);
+        let e = await fails(Connection::connect_with(c));
+        assert(e.kind() == ErrorKind::Timeout, f"{e:?}");
+        try! l.close();
+        let e = await fails(Connection::connect_with(c));
+        assert(e.kind() == ErrorKind::Io, f"{e:?}");
+    });
+}

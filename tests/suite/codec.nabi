@@ -1,0 +1,132 @@
+use sup::err_of;
+use pkg::codec::{decode, encode, text};
+use pkg::{ErrorKind, FromSql, Interval, Numeric, ToSql, Value};
+use std::time::{Date, DateTime, SystemTime, Time};
+use uuid::Uuid;
+
+fn hexed(s: str) -> List<u8> { try core::encoding::hex::decode(s.replace(" ", "")) catch _ { panic(s); } }
+
+fn dec(oid: u32, s: str) -> Value { try decode(oid, hexed(s)) catch e { panic(f"{oid} {s}: {e}"); } }
+
+fn bad(oid: u32, s: str) {
+    let e = err_of(|| { _ = try decode(oid, hexed(s)); });
+    assert(e.kind() == ErrorKind::Protocol, s);
+}
+
+#[test]
+fn scalars() {
+    assert(dec(16, "01") == Value::Bool(true));
+    assert(dec(21, "fffe") == Value::Integer(-2) && dec(23, "80000000") == Value::Integer(-2147483648) && dec(20, "7fffffffffffffff") == Value::Integer(i64::MAX));
+    assert(dec(26, "ffffffff") == Value::Integer(4294967295));
+    assert(dec(700, "3dcccccd") == Value::Real(0.1f32 as f64) && dec(701, "3ff8000000000000") == Value::Real(1.5));
+    assert(dec(25, "c3a9") == Value::Text("\u{e9}") && dec(17, "00ff") == Value::Blob([0u8, 255]));
+    assert(dec(3802, "01 7b7d") == Value::Json("{}") && dec(114, "7b7d") == Value::Json("{}"));
+    assert(dec(1082, "00000000") == Value::Date(try! Date::new(2000, 1, 1)) && dec(1082, "ffffffff") == Value::Date(try! Date::new(1999, 12, 31)));
+    assert(dec(1083, "00000014 1dd75fff") == Value::Time(try! (try! Time::new(23, 59, 59)).with_nanosecond(999999000)));
+    assert(dec(1114, "ffffffffffffffff") == Value::Timestamp(DateTime::of(try! Date::new(1999, 12, 31), try! (try! Time::new(23, 59, 59)).with_nanosecond(999999000))));
+    assert(dec(1186, "ffffffffffffffff 00000002 00000001") == Value::Interval(Interval { months: 1, days: 2, micros: -1 }));
+    assert(dec(2950, "00112233445566778899aabbccddeeff") == Value::Uuid(try! Uuid::parse("00112233-4455-6677-8899-aabbccddeeff")));
+    // What std's types cannot hold keeps its text.
+    assert(dec(1082, "7fffffff") == Value::Text("infinity") && dec(1184, "8000000000000000") == Value::Text("-infinity") && dec(1083, "00000014 1dd76000") == Value::Text("24:00:00"));
+    // Unknown types are text.
+    assert(dec(99999, "61") == Value::Text("a"));
+}
+
+#[test]
+fn malformed_scalars() {
+    bad(16, "");
+    bad(16, "02");
+    bad(16, "0100");
+    bad(23, "000000");
+    bad(23, "0000000000");
+    bad(25, "ff");
+    bad(3802, "");
+    bad(3802, "02 7b7d");
+    bad(1083, "ffffffffffffffff");
+    bad(2950, "00");
+    bad(1700, "0001");
+}
+
+#[test]
+fn arrays() {
+    let head = "00000001 00000000 00000017 00000002 00000001";
+    assert(dec(1007, head + "00000004 00000001 ffffffff") == Value::Array([Value::Integer(1), Value::Null]));
+    assert(dec(1007, "00000000 00000000 00000017") == Value::Array([]));
+    let two = "00000002 00000000 00000017 00000002 00000001 00000001 00000001 00000004 00000001 00000004 00000002";
+    assert(dec(1007, two) == Value::Array([Value::Array([Value::Integer(1)]), Value::Array([Value::Integer(2)])]));
+    bad(1007, "");
+    bad(1007, head);
+    bad(1007, head + "00000004 00000001");
+    bad(1007, head + "00000004 00000001 00000005 00000001");
+    bad(1007, head + "00000004 00000001 00000004 00000001 00");
+    // Another element type, too many dimensions, sizes that do not fit.
+    bad(1007, "00000001 00000000 00000019 00000001 00000001 00000000");
+    bad(1007, "00000007 00000000 00000017" + "0000000100000001".repeat(7) + "ffffffff");
+    bad(1007, "00000001 00000000 00000017 7fffffff 00000001 ffffffff");
+    bad(1007, "00000002 00000000 00000017 ffffffff 00000001 ffffffff 00000001 ffffffff");
+    bad(1007, "00000001 00000000 00000017 00000000 00000001");
+}
+
+fn sent(v: Value, oid: u32) -> str {
+    let w = try encode(v, oid, 1) catch e { return f"{e}"; };
+    match w {
+        (0, b) => try! str::from_utf8(b),
+        (_, b) => "binary " + core::encoding::hex::encode(b),
+        none => "NULL",
+    }
+}
+
+#[test]
+fn parameters() {
+    assert_eq(sent(Value::Integer(5), 23), "5");
+    assert_eq(sent(Value::Null, 23), "NULL");
+    assert_eq(sent(Value::Real(1e300), 701), "1e300");
+    assert_eq(sent(Value::Real(f64::NEG_INFINITY), 701), "-Infinity");
+    assert_eq(sent(Value::Blob([1u8, 255]), 17), "binary 01ff");
+    assert_eq(sent(Value::Date(try! Date::new(2026, 1, 2)), 1082), "2026-01-02");
+    assert_eq(sent(Value::Date(try! Date::new(0, 1, 2)), 1082), "0001-01-02 BC");
+    assert_eq(sent(SystemTime::from_unix(0, 1500).to_sql(), 1184), "1970-01-01 00:00:00.000001+00");
+    assert_eq(sent(Value::Interval(Interval { months: -1, micros: -1500000 }), 1186), "P-1M0DT-1.5S");
+    assert_eq(sent(["a", "q\"\\", "", "NULL", "{,}"].to_sql(), 1009), "{\"a\",\"q\\\"\\\\\",\"\",\"NULL\",\"{,}\"}");
+    assert_eq(sent([[1, 2], [3, 4]].to_sql(), 1007), "{{\"1\",\"2\"},{\"3\",\"4\"}}");
+    let xs: List<i64 | none> = [1, none];
+    assert_eq(sent(xs.to_sql(), 1016), "{\"1\",NULL}");
+    assert_eq(sent([[1u8, 2u8]].to_sql(), 1001), "{\"\\\\x0102\"}");
+}
+
+#[test]
+fn wrong_parameters() {
+    assert_eq(sent(Value::Bool(true), 23), "parameter $1 is bool, but the statement takes integer there");
+    assert_eq(sent(Value::Integer(40000), 21), "parameter $1 is integer, but the statement takes smallint there; the number is out of its range");
+    assert_eq(sent(Value::Real(1.5), 20), "parameter $1 is real, but the statement takes bigint there; convert it to a whole number first");
+    assert_eq(sent(Value::Text("x"), 17), "parameter $1 is text, but the statement takes bytea there; pass its bytes: `s.as_bytes().to_list()`");
+    assert_eq(sent(Value::Timestamp(DateTime::from_unix(0, 0)), 1184), "parameter $1 is timestamp, but the statement takes timestamptz there; a `DateTime` has no time zone; pass a `SystemTime`");
+    assert_eq(sent(Value::Numeric(Numeric::new(15, 1)), 701), "parameter $1 is numeric, but the statement takes double precision there; it would be rounded; do so with `to_f64()`");
+    assert_eq(sent(Value::Integer(1), 1007), "parameter $1 is integer, but the statement takes integer[] there; pass a list: `[..].to_sql()`");
+    assert_eq(sent([true].to_sql(), 1007), "parameter $1 is array, but the statement takes integer[] there; an element is bool");
+    // No message quotes the value.
+    let e = sent(Value::Text("hush\0hush"), 25);
+    assert(e.contains("NUL") && !e.contains("hush"), e);
+}
+
+fn why<T: FromSql>(v: Value) -> str { try { _ = try T::from_sql(v); "" } catch e { e.message() } }
+
+#[test]
+fn conversions() {
+    assert((try! i32::from_sql(Value::Integer(5))) == 5 && (try! i64::from_sql(Value::Numeric(Numeric::new(500, 2)))) == 5);
+    assert((try! u64::from_sql(Value::Numeric(try! Numeric::parse("18446744073709551615")))) == u64::MAX);
+    assert_eq(why::<i8>(Value::Integer(200)), "the number is out of range for i8; read it as `i64`");
+    assert_eq(why::<i64>(Value::Numeric(Numeric::new(15, 1))), "expected i64, found a numeric that is not whole; read it as `postgres::Numeric`");
+    assert_eq(why::<str>(Value::Null), "expected str, found null; read it as `str | none`");
+    assert(why::<f64>(Value::Numeric(Numeric::new(1, 1))).contains("would round"));
+    assert_eq(why::<f64>(Value::Integer(9007199254740993)), "expected f64, found integer; read it as `i64`");
+    assert_eq(why::<DateTime>(Value::TimestampTz(DateTime::from_unix(0, 0))), "expected std::time::DateTime, found timestamptz; read it as `std::time::SystemTime`");
+    assert_eq(why::<List<i32>>(Value::Array([Value::Null])), "element 0: expected i32, found null; read it as `i32 | none`");
+    assert(why::<List<str>>(Value::Text("{a,b}")).contains("::text[]"));
+    assert(why::<SystemTime>(Value::TimestampTz(try! DateTime::new(9999, 1, 1, 0, 0, 0))).contains("out of range"));
+    let t = SystemTime::from_unix(1234567890, 123456000);
+    assert(try! SystemTime::from_sql(t.to_sql()) == t);
+    assert((try! List::<u8>::from_sql(Value::Blob([1u8]))) == [1u8] && (try! char::from_sql(Value::Text("x"))) == 'x');
+    assert_eq(f"{Value::Array([Value::Integer(1), Value::Null])} {Value::Real(2.5)} {Value::Null} {Value::Blob([10u8])}", "{\"1\",NULL} 2.5 NULL \\x0a");
+    assert_eq(text(Value::Bool(false)), "f");
+}

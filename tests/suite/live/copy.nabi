@@ -1,0 +1,58 @@
+use sup::{fails, with};
+use pkg::{Connection, ErrorKind, Param, Value};
+
+#[test]
+#[ignore]
+fn in_and_out() {
+    with(async |db: Connection| {
+        try await db.execute("CREATE TEMP TABLE t(id int, s text, b bytea)");
+        let c = try await db.copy_in("COPY t FROM STDIN");
+        for i in 0..20000 {
+            let row: List<Param> = [i as i64, f"tab\t line\n back\\slash \\N {i}", [i as u8, 0]];
+            try await c.row(row);
+        }
+        try await c.row([none, none, none]);
+        assert_eq(try await c.finish(), 20001);
+        assert((await fails(c.finish())).kind() == ErrorKind::Misuse);
+        let r = try await db.query_row("SELECT * FROM t WHERE id = 12345");
+        assert(r.values() == [Value::Integer(12345), Value::Text("tab\t line\n back\\slash \\N 12345"), Value::Blob([57u8, 0])], f"{r:?}");
+        assert(try await db.query_value("SELECT count(*) FROM t WHERE id IS NULL AND s IS NULL AND b IS NULL") == Value::Integer(1));
+
+        try await db.execute("CREATE TEMP TABLE u(id int, s text)");
+        let c = try await db.copy_in("COPY u FROM STDIN WITH (FORMAT csv)");
+        try await c.write("1,\"a,b\"\n2,");
+        try await c.write("x\n");
+        assert_eq(try await c.finish(), 2);
+        let o = try await db.copy_out("COPY (SELECT * FROM u ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER)");
+        assert_eq(try str::from_utf8(try await o.read_all()), "id,s\n1,\"a,b\"\n2,x\n");
+        assert(try await o.next() is none);
+        assert(try await db.query_value("SELECT 1") == Value::Integer(1));
+    });
+}
+
+#[test]
+#[ignore]
+fn nothing_loaded() {
+    with(async |db: Connection| {
+        try await db.execute("CREATE TEMP TABLE t(id int)");
+        {
+            let c = try await db.copy_in("COPY t FROM STDIN");
+            for i in 0..50000 { try await c.row([i as i64]); }
+            assert((await fails(db.query("SELECT 1"))).message().contains("COPY"));
+        }
+        assert(try await db.query_value("SELECT count(*) FROM t") == Value::Integer(0));
+        let c = try await db.copy_in("COPY t FROM STDIN");
+        try await c.write("1\nx\n");
+        assert((await fails(c.finish())).kind() == ErrorKind::Data);
+        assert((await fails(db.copy_in("SELECT 1"))).message().contains("COPY .. FROM STDIN"));
+        assert((await fails(db.copy_out("COPY t FROM STDIN"))).message().contains("COPY .. TO STDOUT"));
+        assert((await fails(db.copy_in("COPY nope FROM STDIN"))).code() == "42P01");
+        assert(try await db.query_value("SELECT count(*) FROM t") == Value::Integer(0));
+        // An output left half way closes the connection.
+        {
+            let o = try await db.copy_out("COPY (SELECT * FROM generate_series(1, 100000)) TO STDOUT");
+            _ = try await o.next();
+        }
+        assert(!db.is_open());
+    });
+}

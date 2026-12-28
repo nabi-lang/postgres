@@ -1,0 +1,37 @@
+//! Against a real server: `NABI_POSTGRES_URL`, a role that may create
+//! tables in its database.
+
+mod cancel;
+mod copy;
+mod notify;
+mod pool;
+mod query;
+mod tls;
+mod tx;
+mod types;
+
+use pkg::{Config, Connection, PostgresError};
+use core::future::TryAsyncFuture;
+
+pub fn url() -> str { try std::env::var("NABI_POSTGRES_URL") catch _ { panic("set NABI_POSTGRES_URL to run the live tests"); } }
+
+pub fn config() -> Config { try Config::parse(url()) catch e { panic(f"{e}"); } }
+
+/// For names that two runs at once must not share.
+pub fn tag() -> u32 { std::random::range(0..=u32::MAX) }
+
+/// Run `f` with a connection; its errors fail the test.
+pub fn with(f: fn(Connection) -> TryAsyncFuture<(), any Error>) {
+    task::block_on(async {
+        try {
+            let db = await Connection::connect(url());
+            await f(db);
+        } catch e { panic(f"{e} {if e is PostgresError { e.detail() } else { "" }}"); }
+    });
+}
+
+/// The error of `f`; a panic when it throws none.
+pub async fn fails<T>(f: TryAsyncFuture<T, PostgresError>) -> PostgresError {
+    try { _ = await f; } catch e: PostgresError { return e; };
+    panic("expected an error, got none");
+}

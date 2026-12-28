@@ -1,0 +1,435 @@
+//! PostgreSQL values: `Value`, `Param` (what a statement takes) and the
+//! `ToSql` / `FromSql` conversions.
+
+use pkg::{ErrorKind, Numeric, PostgresError};
+use core::num::bigint::Int;
+use std::time::{Date, DateTime, SystemTime, Time};
+use uuid::Uuid;
+
+/// One value. Types not named here (enums, ranges, network addresses,
+/// `money`, ..) come as `Text`, as `psql` shows them, and so do the
+/// values Nabi's types cannot hold: an infinite date, the time 24:00.
+///
+/// ```nabi
+/// use postgres::Value;
+/// assert(Value::Integer(7).kind() == "integer" && Value::Null.is_null());
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// `smallint`, `integer`, `bigint`, `oid`.
+    Integer(i64),
+    /// `real`, `double precision`.
+    Real(f64),
+    Numeric(Numeric),
+    Text(str),
+    /// `bytea`.
+    Blob(List<u8>),
+    Date(Date),
+    Time(Time),
+    /// `timestamp`: a date and time of no time zone.
+    Timestamp(DateTime),
+    /// `timestamptz`: a moment, here in UTC.
+    TimestampTz(DateTime),
+    Interval(Interval),
+    Uuid(Uuid),
+    /// `json` and `jsonb`, as text.
+    Json(str),
+    /// An array; one of several dimensions holds arrays.
+    Array(List<Value>),
+}
+
+/// A length of time as the calendar counts it: months and days are not a
+/// fixed number of seconds.
+///
+/// ```nabi
+/// let i = postgres::Interval { months: 1, days: 2, micros: 3500000 };
+/// assert(i.to_str() == "P1M2DT3.5S");
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Interval {
+    pub months: i32 = 0;
+    pub days: i32 = 0;
+    pub micros: i64 = 0;
+}
+
+impl Display for Interval {
+    /// ISO 8601: `P1M2DT3.5S`.
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let sign = if self.micros < 0 { "-" } else { "" };
+        let us = self.micros.unsigned_abs();
+        let frac = if us % 1000000 == 0 { "" } else { f".{us % 1000000:06}".trim_end_matches("0") };
+        try f.write_str(f"P{self.months}M{self.days}DT{sign}{us / 1000000}{frac}S");
+    }
+}
+
+impl Value {
+    /// The value's kind in a word, as error messages use it.
+    pub fn kind(self) -> str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Integer(_) => "integer",
+            Value::Real(_) => "real",
+            Value::Numeric(_) => "numeric",
+            Value::Text(_) => "text",
+            Value::Blob(_) => "bytea",
+            Value::Date(_) => "date",
+            Value::Time(_) => "time",
+            Value::Timestamp(_) => "timestamp",
+            Value::TimestampTz(_) => "timestamptz",
+            Value::Interval(_) => "interval",
+            Value::Uuid(_) => "uuid",
+            Value::Json(_) => "json",
+            Value::Array(_) => "array",
+        }
+    }
+
+    /// `true` for `Null`.
+    pub fn is_null(self) -> bool { self is Value::Null }
+}
+
+impl Display for Value {
+    /// The value as PostgreSQL writes it: `NULL`, `42`, `1.50`, the text
+    /// as it is, bytes as `\\x..`, an array as `{..}`.
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = match self {
+            Value::Real(x) => f"{x}",
+            v => pkg::codec::text(v),
+        };
+        try f.write_str(s);
+    }
+}
+
+/// A statement parameter. A literal fits as it is (`[1, 2.5, "a", true,
+/// none, [0u8]]`), and so do a `Numeric`, a `Uuid`, a `json::Value` and
+/// std's `Date`, `Time`, `DateTime` and `SystemTime`. Other integer types
+/// go through `as i64`, a list for `= ANY($1)` through `.to_sql()`.
+///
+/// ```nabi
+/// use postgres::ToSql;
+/// let n: i32 = 3;
+/// let ps: List<postgres::Param> = [n as i64, "x", none, ["a", "b"].to_sql()];
+/// assert(ps.len() == 4);
+/// ```
+pub type Param = i64 | f64 | str | bool | List<u8> | Numeric | Date | Time | DateTime | SystemTime | Interval | Uuid | json::Value | Value | none;
+
+/// `p` as a `Value`.
+pub(pkg) fn param_value(p: Param) -> Value {
+    match p {
+        n: i64 => Value::Integer(n),
+        x: f64 => Value::Real(x),
+        s: str => Value::Text(s),
+        b: bool => Value::Bool(b),
+        l: List<u8> => Value::Blob(l),
+        n: Numeric => Value::Numeric(n),
+        d: Date => Value::Date(d),
+        t: Time => Value::Time(t),
+        d: DateTime => Value::Timestamp(d),
+        t: SystemTime => t.to_sql(),
+        i: Interval => Value::Interval(i),
+        u: Uuid => Value::Uuid(u),
+        j: json::Value => Value::Json(j.to_str()),
+        v: Value => v,
+        none => Value::Null,
+    }
+}
+
+/// A Nabi value as a PostgreSQL value.
+///
+/// ```nabi
+/// use postgres::{ToSql, Value};
+/// struct Cents(i64);
+/// impl ToSql for Cents {
+///     fn to_sql(self) -> Value { Value::Integer(self.0) }
+/// }
+/// assert(Cents(250).to_sql() == Value::Integer(250));
+/// ```
+pub trait ToSql {
+    fn to_sql(self) -> Value;
+}
+
+/// A Nabi value from a PostgreSQL value; the target type decides how `v`
+/// reads. A NULL reads only as `T | none` or `Value`, and nothing is
+/// rounded without a word: a `numeric` does not read as `f64`.
+///
+/// ```nabi
+/// use postgres::{FromSql, PostgresError, Value};
+/// struct Flag(bool);
+/// impl FromSql for Flag {
+///     fn from_sql(v: Value) throws (PostgresError) -> Flag { Flag(try bool::from_sql(v)) }
+/// }
+/// assert((try! Flag::from_sql(Value::Bool(true))).0);
+/// ```
+pub trait FromSql {
+    fn from_sql(v: Value) throws (PostgresError) -> Self;
+}
+
+pub(pkg) fn wrong(msg: str) -> PostgresError { PostgresError::new(ErrorKind::Mismatch, msg) }
+
+/// A value that does not fit type `want`, with what to write instead.
+pub(pkg) fn mismatch(v: Value, want: str) -> PostgresError {
+    let help = match v {
+        Value::Null => f"{want} | none",
+        Value::Bool(_) => "bool",
+        Value::Integer(_) => "i64",
+        Value::Real(_) => "f64",
+        Value::Numeric(_) => "postgres::Numeric",
+        Value::Text(_) => "str",
+        Value::Blob(_) => "List<u8>",
+        Value::Date(_) => "std::time::Date",
+        Value::Time(_) => "std::time::Time",
+        Value::Timestamp(_) => "std::time::DateTime",
+        Value::TimestampTz(_) => "std::time::SystemTime",
+        Value::Interval(_) => "postgres::Interval",
+        Value::Uuid(_) => "uuid::Uuid",
+        Value::Json(_) => "json::Value",
+        Value::Array(_) => "List<T>",
+    };
+    wrong(f"expected {want}, found {v.kind()}; read it as `{help}`")
+}
+
+impl ToSql for Value { fn to_sql(self) -> Value { self } }
+impl FromSql for Value { fn from_sql(v: Value) throws (PostgresError) -> Value { v } }
+
+impl ToSql for i8 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for i16 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for i32 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for i64 { fn to_sql(self) -> Value { Value::Integer(self) } }
+impl ToSql for isize { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for u8 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for u16 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for u32 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+
+/// An integer column, or a whole `numeric`, as type `want` in `[lo, hi]`.
+fn int_in(v: Value, want: str, lo: int, hi: int) throws (PostgresError) -> int {
+    let n: int = match v {
+        Value::Integer(n) => n.into(),
+        // `sum(bigint)` is a numeric.
+        Value::Numeric(x) => x.to_int() ?? { throw wrong(f"expected {want}, found a numeric that is not whole; read it as `postgres::Numeric`"); },
+        _ => throw mismatch(v, want),
+    };
+    if n < lo || n > hi { throw PostgresError::new(ErrorKind::Range, f"the number is out of range for {want}; read it as `{if v is Value::Integer { "i64" } else { "postgres::Numeric" }}`"); }
+    n
+}
+
+impl FromSql for i8 { fn from_sql(v: Value) throws (PostgresError) -> i8 { let n = try int_in(v, "i8", -128, 127); try! n.try_into::<i8>() } }
+impl FromSql for i16 { fn from_sql(v: Value) throws (PostgresError) -> i16 { let n = try int_in(v, "i16", -32768, 32767); try! n.try_into::<i16>() } }
+impl FromSql for i32 { fn from_sql(v: Value) throws (PostgresError) -> i32 { let n = try int_in(v, "i32", -2147483648, 2147483647); try! n.try_into::<i32>() } }
+impl FromSql for i64 {
+    fn from_sql(v: Value) throws (PostgresError) -> i64 {
+        if let Value::Integer(n) = v { return n; }
+        let n = try int_in(v, "i64", i64::MIN.into(), i64::MAX.into());
+        try! n.try_into::<i64>()
+    }
+}
+impl FromSql for isize { fn from_sql(v: Value) throws (PostgresError) -> isize { let n = try int_in(v, "isize", isize::MIN.into(), isize::MAX.into()); try! n.try_into::<isize>() } }
+impl FromSql for u8 { fn from_sql(v: Value) throws (PostgresError) -> u8 { let n = try int_in(v, "u8", 0, 255); try! n.try_into::<u8>() } }
+impl FromSql for u16 { fn from_sql(v: Value) throws (PostgresError) -> u16 { let n = try int_in(v, "u16", 0, 65535); try! n.try_into::<u16>() } }
+impl FromSql for u32 { fn from_sql(v: Value) throws (PostgresError) -> u32 { let n = try int_in(v, "u32", 0, 4294967295); try! n.try_into::<u32>() } }
+impl FromSql for u64 { fn from_sql(v: Value) throws (PostgresError) -> u64 { let n = try int_in(v, "u64", 0, u64::MAX.into()); try! n.try_into::<u64>() } }
+impl FromSql for usize { fn from_sql(v: Value) throws (PostgresError) -> usize { let n = try int_in(v, "usize", 0, usize::MAX.into()); try! n.try_into::<usize>() } }
+
+impl ToSql for Int { fn to_sql(self) -> Value { Value::Numeric(Numeric::new(self, 0)) } }
+impl FromSql for Int {
+    fn from_sql(v: Value) throws (PostgresError) -> int {
+        match v {
+            Value::Integer(n) => n.into(),
+            Value::Numeric(x) => x.to_int() ?? { throw wrong("expected int, found a numeric that is not whole; read it as `postgres::Numeric`"); },
+            _ => throw mismatch(v, "int"),
+        }
+    }
+}
+
+impl ToSql for f64 { fn to_sql(self) -> Value { Value::Real(self) } }
+impl ToSql for f32 { fn to_sql(self) -> Value { Value::Real(self as f64) } }
+
+/// Integers up to here are exact as `f64`.
+const EXACT: i64 = 9007199254740992;
+
+impl FromSql for f64 {
+    /// A real, or an integer that `f64` holds exactly.
+    fn from_sql(v: Value) throws (PostgresError) -> f64 {
+        match v {
+            Value::Real(x) => x,
+            Value::Integer(n) if -EXACT <= n <= EXACT => n as f64,
+            Value::Numeric(_) => throw wrong("expected f64, found numeric, which f64 would round; read it as `postgres::Numeric`, or cast it in SQL: `x::float8`"),
+            _ => throw mismatch(v, "f64"),
+        }
+    }
+}
+
+impl FromSql for f32 {
+    /// A `real` exactly; a `double precision` as the nearest `f32`.
+    fn from_sql(v: Value) throws (PostgresError) -> f32 { (try f64::from_sql(v)) as f32 }
+}
+
+impl ToSql for Numeric { fn to_sql(self) -> Value { Value::Numeric(self) } }
+impl FromSql for Numeric {
+    fn from_sql(v: Value) throws (PostgresError) -> Numeric {
+        match v {
+            Value::Numeric(n) => n,
+            Value::Integer(n) => Numeric::new(n.into(), 0),
+            _ => throw mismatch(v, "postgres::Numeric"),
+        }
+    }
+}
+
+impl ToSql for bool { fn to_sql(self) -> Value { Value::Bool(self) } }
+impl FromSql for bool {
+    fn from_sql(v: Value) throws (PostgresError) -> bool {
+        match v {
+            Value::Bool(b) => b,
+            _ => throw mismatch(v, "bool"),
+        }
+    }
+}
+
+impl ToSql for str { fn to_sql(self) -> Value { Value::Text(self) } }
+impl FromSql for str {
+    /// Text, or JSON as it was sent.
+    fn from_sql(v: Value) throws (PostgresError) -> str {
+        match v {
+            Value::Text(s) => s,
+            Value::Json(s) => s,
+            _ => throw mismatch(v, "str"),
+        }
+    }
+}
+
+impl ToSql for char { fn to_sql(self) -> Value { Value::Text(self.to_str()) } }
+impl FromSql for char {
+    fn from_sql(v: Value) throws (PostgresError) -> char {
+        let cs = (try str::from_sql(v)).chars();
+        let c = cs.next() ?? { throw wrong("expected char, found empty text; read it as `str`"); };
+        if cs.next() is char { throw wrong("expected char, found longer text; read it as `str`"); }
+        c
+    }
+}
+
+impl ToSql for Date { fn to_sql(self) -> Value { Value::Date(self) } }
+impl FromSql for Date {
+    fn from_sql(v: Value) throws (PostgresError) -> Date {
+        match v {
+            Value::Date(d) => d,
+            _ => throw mismatch(v, "std::time::Date"),
+        }
+    }
+}
+
+impl ToSql for Time { fn to_sql(self) -> Value { Value::Time(self) } }
+impl FromSql for Time {
+    fn from_sql(v: Value) throws (PostgresError) -> Time {
+        match v {
+            Value::Time(t) => t,
+            _ => throw mismatch(v, "std::time::Time"),
+        }
+    }
+}
+
+impl ToSql for DateTime { fn to_sql(self) -> Value { Value::Timestamp(self) } }
+impl FromSql for DateTime {
+    /// A `timestamp`. A `timestamptz` is a moment: read `SystemTime`.
+    fn from_sql(v: Value) throws (PostgresError) -> DateTime {
+        match v {
+            Value::Timestamp(d) => d,
+            _ => throw mismatch(v, "std::time::DateTime"),
+        }
+    }
+}
+
+impl ToSql for SystemTime { fn to_sql(self) -> Value { Value::TimestampTz(DateTime::from_unix(self.unix_secs(), self.subsec_nanos())) } }
+impl FromSql for SystemTime {
+    /// A `timestamptz` of the years 1678 to 2261, which `SystemTime` holds.
+    fn from_sql(v: Value) throws (PostgresError) -> SystemTime {
+        match v {
+            Value::TimestampTz(d) => {
+                if d.year() < 1678 || d.year() > 2261 {
+                    throw PostgresError::new(ErrorKind::Range, f"the year {d.year()} is out of range for std::time::SystemTime; read it as `postgres::Value`");
+                }
+                SystemTime::from_unix(d.unix_secs(), d.nanosecond() as u32)
+            },
+            _ => throw mismatch(v, "std::time::SystemTime"),
+        }
+    }
+}
+
+impl ToSql for Interval { fn to_sql(self) -> Value { Value::Interval(self) } }
+impl FromSql for Interval {
+    fn from_sql(v: Value) throws (PostgresError) -> Interval {
+        match v {
+            Value::Interval(i) => i,
+            _ => throw mismatch(v, "postgres::Interval"),
+        }
+    }
+}
+
+impl ToSql for Uuid { fn to_sql(self) -> Value { Value::Uuid(self) } }
+impl FromSql for Uuid {
+    fn from_sql(v: Value) throws (PostgresError) -> Uuid {
+        match v {
+            Value::Uuid(u) => u,
+            _ => throw mismatch(v, "uuid::Uuid"),
+        }
+    }
+}
+
+impl ToSql for json::Value { fn to_sql(self) -> Value { Value::Json(self.to_str()) } }
+impl FromSql for json::Value {
+    /// `json` or `jsonb`. A number with a fraction becomes an `f64`; read
+    /// `str` for the exact text.
+    fn from_sql(v: Value) throws (PostgresError) -> json::Value {
+        match v {
+            Value::Json(s) => try json::parse(s) catch e { throw wrong(f"the JSON cannot be read at {e.line()}:{e.col()}"); },
+            _ => throw mismatch(v, "json::Value"),
+        }
+    }
+}
+
+impl<T: ToSql> ToSql for List<T> {
+    /// An array; a `List<u8>` is a `bytea`.
+    fn to_sql(self) -> Value {
+        if T is u8 { return Value::Blob(self); }
+        Value::Array(self.iter().map(|x| x.to_sql()).collect::<List<Value>>())
+    }
+}
+
+impl<T: FromSql> FromSql for List<T> {
+    /// An array; a `List<u8>` is a `bytea`. An array with a NULL reads as
+    /// `List<T | none>`.
+    fn from_sql(v: Value) throws (PostgresError) -> List<T> {
+        if T is u8 {
+            match v {
+                Value::Blob(b) => return b,
+                _ => throw mismatch(v, "List<u8>"),
+            }
+        }
+        let xs = match v {
+            Value::Array(l) => l,
+            Value::Text(s) if s.starts_with("{") => throw wrong("the array's element type is not one this package knows; cast it in SQL: `x::text[]`"),
+            _ => throw mismatch(v, "List<T>"),
+        };
+        let out: List<T> = List::with_capacity(xs.len());
+        for (i, x) in xs.iter().enumerate() {
+            out.push(try T::from_sql(x) catch e { throw PostgresError::new(e.kind, f"element {i}: {e.msg}"); });
+        }
+        out
+    }
+}
+
+impl<T: ToSql> ToSql for T | none {
+    fn to_sql(self) -> Value {
+        match self {
+            none => Value::Null,
+            x => x.to_sql(),
+        }
+    }
+}
+
+impl<T: FromSql> FromSql for T | none {
+    fn from_sql(v: Value) throws (PostgresError) -> T | none {
+        if v.is_null() { return none; }
+        try T::from_sql(v)
+    }
+}

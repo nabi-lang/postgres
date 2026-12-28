@@ -1,0 +1,118 @@
+//! `Row`: one result row, and `FromRow`, rows as structs.
+
+use pkg::{ErrorKind, FromSql, PostgresError, Value};
+
+/// A column by position (from 0) or by name. Names match exactly first,
+/// then ignoring ASCII case.
+pub type Column = usize | str;
+
+/// One result row.
+///
+/// ```nabi
+/// use postgres::{Row, Value};
+/// let r = Row::new(["n", "note"], [Value::Integer(7), Value::Null]);
+/// assert(try! r.get::<i64>("n") == 7);
+/// assert(try! r.get::<str | none>("note") == none);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Row {
+    cols: List<str>;
+    vals: List<Value>;
+}
+
+impl Row {
+    /// A row of your own, for tests. Panics when the lists differ in
+    /// length.
+    pub fn new(cols: List<str>, vals: List<Value>) -> Row {
+        assert(cols.len() == vals.len(), "a row has one name for each value");
+        Row { cols: cols, vals: vals }
+    }
+
+    /// The number of columns.
+    pub fn len(self) -> usize { self.vals.len() }
+
+    /// The column names, in order.
+    pub fn columns(self) -> List<str> { self.cols }
+
+    /// The values, in column order.
+    pub fn values(self) -> List<Value> { self.vals }
+
+    /// The position of column `c`.
+    ///
+    /// ```nabi
+    /// use postgres::{Row, Value};
+    /// let r = Row::new(["a", "b"], [Value::Null, Value::Null]);
+    /// assert(try! r.index("B") == 1usize);
+    /// ```
+    pub fn index(self, c: Column) throws (PostgresError) -> usize {
+        match c {
+            i: usize => {
+                if i >= self.vals.len() {
+                    throw PostgresError::new(ErrorKind::Range, f"column {i} is out of range: the row has {self.vals.len()} columns (from 0)");
+                }
+                i
+            },
+            name: str => {
+                if let i: usize = self.cols.iter().position(|n| n == name) { return i; }
+                if let i: usize = self.cols.iter().position(|n| n.eq_ignore_case(name)) { return i; }
+                let have = self.cols.iter().map(|n| f"`{n}`").collect::<List<str>>().join(", ");
+                throw PostgresError::new(ErrorKind::Range, f"no column `{name}`; the columns are {have}");
+            },
+        }
+    }
+
+    /// Column `c` as a `Value`.
+    pub fn value(self, c: Column) throws (PostgresError) -> Value { self.vals[try self.index(c)] }
+
+    /// Column `c` as a `T`. A NULL reads only as `T | none` (or `Value`).
+    ///
+    /// ```nabi
+    /// use postgres::{Row, Value};
+    /// let r = Row::new(["name", "tags"], [Value::Text("ada"), Value::Array([Value::Text("x")])]);
+    /// let name: str = try! r.get("name");
+    /// assert(name == "ada" && (try! r.get::<List<str>>("tags")) == ["x"]);
+    /// ```
+    pub fn get<T: FromSql>(self, c: Column) throws (PostgresError) -> T {
+        let i = try self.index(c);
+        try T::from_sql(self.vals[i]) catch e {
+            throw PostgresError::new(e.kind, f"column `{self.cols[i]}` ({i}): {e.msg}");
+        }
+    }
+
+    /// `true` when the row has a column named `name`.
+    pub fn has(self, name: str) -> bool { self.cols.iter().any(|n| n.eq_ignore_case(name)) }
+
+    /// The row as a `T`, a struct with `#[derive(Sql)]`.
+    ///
+    /// ```nabi
+    /// use postgres::{Row, Value};
+    ///
+    /// #[derive(postgres::Sql)]
+    /// struct P { name: str; age: i32; }
+    ///
+    /// let p = try! Row::new(["name", "age"], [Value::Text("ada"), Value::Integer(36)]).to::<P>();
+    /// assert(p.name == "ada" && p.age == 36);
+    /// ```
+    pub fn to<T: FromRow>(self) throws (PostgresError) -> T { try T::from_row(self) }
+
+    /// `true` when column `c` is NULL.
+    pub fn is_null(self, c: Column) throws (PostgresError) -> bool { self.vals[try self.index(c)].is_null() }
+}
+
+/// A Nabi value from a whole row; `#[derive(Sql)]` writes it for a
+/// struct, field by field from the columns of the same name.
+///
+/// ```nabi
+/// use postgres::{FromRow, PostgresError, Row, Value};
+/// struct Pair { a: i64; b: i64; }
+/// impl FromRow for Pair {
+///     fn from_row(r: Row) throws (PostgresError) -> Pair {
+///         Pair { a: try r.get("a"), b: try r.get("b") }
+///     }
+/// }
+/// let p: Pair = try! Row::new(["a", "b"], [Value::Integer(1), Value::Integer(2)]).to();
+/// assert(p.a + p.b == 3);
+/// ```
+pub trait FromRow {
+    fn from_row(r: Row) throws (PostgresError) -> Self;
+}

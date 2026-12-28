@@ -1,0 +1,78 @@
+use sup::{fails, tag, url, with};
+use pkg::{Connection, ErrorKind, Isolation, TxOptions, Value};
+
+#[test]
+#[ignore]
+fn commit_and_rollback() {
+    with(async |db: Connection| {
+        try await db.execute("CREATE TEMP TABLE t(n int)");
+        let n = async || { try await db.query_value("SELECT count(*) FROM t") };
+        {
+            let tx = try await db.begin();
+            assert(!db.is_autocommit());
+            try await db.execute("INSERT INTO t VALUES (1)");
+            try await tx.commit();
+            assert((await fails(tx.commit())).kind() == ErrorKind::Misuse);
+        }
+        assert(db.is_autocommit() && try await n() == Value::Integer(1));
+        {
+            let _tx = try await db.begin();
+            try await db.execute("INSERT INTO t VALUES (2)");
+        }
+        assert(db.is_autocommit() && try await n() == Value::Integer(1));
+        let tx = try await db.begin();
+        try await db.execute("INSERT INTO t VALUES (2)");
+        assert((await fails(db.begin())).message().contains("`savepoint`"));
+        {
+            let _sp = try await db.savepoint();
+            try await db.execute("INSERT INTO t VALUES (3)");
+            assert((await fails(db.execute("SELEC"))).kind() == ErrorKind::Error);
+            // The transaction has failed; the savepoint undoes that too.
+        }
+        let sp = try await db.savepoint();
+        try await db.execute("INSERT INTO t VALUES (4)");
+        try await sp.commit();
+        try await tx.commit();
+        assert(try await n() == Value::Integer(3));
+        assert((await fails(db.savepoint())).message().contains("`begin`"));
+    });
+}
+
+#[test]
+#[ignore]
+fn a_failed_one_does_not_commit() {
+    with(async |db: Connection| {
+        try await db.execute("CREATE TEMP TABLE t(n int)");
+        let tx = try await db.begin();
+        try await db.execute("INSERT INTO t VALUES (1)");
+        _ = await fails(db.execute("SELEC"));
+        assert_eq((await fails(db.query("SELECT 1"))).code(), "25P02");
+        let e = await fails(tx.commit());
+        assert(e.message().contains("nothing was committed"), f"{e}");
+        assert(db.is_autocommit() && try await db.query_value("SELECT count(*) FROM t") == Value::Integer(0));
+    });
+}
+
+#[test]
+#[ignore]
+fn conflicts() {
+    with(async |a: Connection| {
+        let b = try await Connection::connect(url());
+        let name = f"conflict_{tag()}";
+        try await a.execute_batch(f"DROP TABLE IF EXISTS {name}; CREATE TABLE {name}(n int); INSERT INTO {name} VALUES (0)");
+        let o = TxOptions { isolation: Isolation::RepeatableRead };
+        let ta = try await a.begin(o);
+        let tb = try await b.begin(o);
+        _ = try await a.query(f"SELECT * FROM {name}");
+        _ = try await b.query(f"SELECT * FROM {name}");
+        try await a.execute(f"UPDATE {name} SET n = 1");
+        try await ta.commit();
+        let e = await fails(b.execute(f"UPDATE {name} SET n = 2"));
+        assert(e.is_retryable() && e.kind() == ErrorKind::Conflict, f"{e:?}");
+        try await tb.rollback();
+        try await a.execute_batch(f"DROP TABLE {name}");
+        let ro = try await a.begin(TxOptions { read_only: true });
+        assert_eq((await fails(a.execute("CREATE TABLE never(x int)"))).code(), "25006");
+        try await ro.rollback();
+    });
+}

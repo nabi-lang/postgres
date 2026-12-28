@@ -1,0 +1,55 @@
+// Reading rows off the wire and writing parameters, with no server.
+
+use pkg::codec::{decode, encode};
+use pkg::{Numeric, ToSql, Value};
+use core::bench::Bench;
+use core::hint::black_box;
+
+fn must(v: Value) -> List<u8> { (try encode(v, 25, 1) catch e { panic(f"{e}"); })?.1 ?? [] }
+
+#[bench]
+fn decode_int8(b: Bench) {
+    let x = [0u8, 0, 0, 0, 0, 1, 2, 3];
+    b.iter(|| black_box(try decode(20, x) catch _ { Value::Null }));
+}
+
+#[bench]
+fn decode_text(b: Bench) {
+    let x = "a name of the usual length".as_bytes();
+    b.iter(|| black_box(try decode(25, x) catch _ { Value::Null }));
+}
+
+#[bench]
+fn decode_numeric(b: Bench) {
+    // 12345678.90
+    let x = [0u8, 3, 0, 1, 0, 0, 0, 2, 0x04, 0xd2, 0x16, 0x2e, 0x23, 0x28];
+    b.iter(|| black_box(try decode(1700, x) catch _ { Value::Null }));
+}
+
+#[bench]
+fn decode_int_array(b: Bench) {
+    let x: List<u8> = [0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 3, 232, 0, 0, 0, 1];
+    for i in 0..1000 { x.extend([0u8, 0, 0, 4, 0, 0, (i / 256) as u8, (i % 256) as u8]); }
+    b.iter(|| black_box(try decode(1007, x) catch _ { Value::Null }));
+}
+
+#[bench]
+fn encode_row(b: Bench) {
+    let n = Numeric::new(1990, 2);
+    b.iter(|| {
+        black_box(must(Value::Integer(12345)));
+        black_box(must(Value::Text("a name of the usual length")));
+        black_box(must(Value::Numeric(n)));
+    });
+}
+
+#[bench]
+fn encode_int_array(b: Bench) {
+    let xs = (0..1000).to_list();
+    b.iter(|| black_box(array(xs)));
+}
+
+fn array(xs: List<i64>) -> usize {
+    let w = try encode(xs.to_sql(), 1016, 1) catch e { panic(f"{e}"); };
+    w?.1.len() ?? 0
+}

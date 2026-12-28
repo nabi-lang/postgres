@@ -1,0 +1,24 @@
+use sup::err_of;
+use pkg::{Config, Tls};
+
+fn why(url: str) -> str { err_of(|| { _ = try Config::parse(url); }).message() }
+
+#[test]
+fn urls() {
+    let c = try! Config::parse("postgresql://me:p%40%2Fs@[::1]:6000/my%20db?application_name=a%26b&sslmode=disable&query_timeout=7&statement_cache=0");
+    assert(c.user == "me" && c.password == "p@/s" && c.host == "::1" && c.port == 6000 && c.database == "my db");
+    assert(c.application_name == "a&b" && c.tls == Tls::Plaintext && c.query_timeout == Duration::secs(7) && c.statement_cache == 0);
+    let d = try! Config::parse("postgres://me@");
+    assert(d.host == "localhost" && d.port == 5432 && d.tls == Tls::Verify && d.database == "");
+}
+
+#[test]
+fn refused_without_the_password() {
+    for u in ["me:hush@h/db", "postgres://me:hush/x@h/db", "postgres://me:hu%zzsh@h", "postgres://me:hush@h:99999/", "postgres://a@me:hush@h/", "postgres://me:hush@h/?x=1", "postgres://me:hush@h/?sslmode=prefer", "postgres://me:hush@h/?query_timeout=0", "postgres://me:hush@h/#", "postgres://:hush@h/", "postgres://h/db", "postgres://me:hush%00@h"] {
+        let e = why(u);
+        assert(!e.contains("hush") && !e.contains("hu%"), e);
+    }
+    assert(why("postgres://me@h/?sslmode=prefer").contains("sslmode=verify-full"));
+    let c = Config { user: "me", password: "hush" };
+    assert(!f"{c:?}".contains("hush") && f"{c:?}".contains("hidden"));
+}

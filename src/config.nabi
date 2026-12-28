@@ -1,0 +1,157 @@
+//! `Config`: where the server is and how to log in.
+
+use pkg::PostgresError;
+use pkg::error::misuse;
+use core::encoding::percent;
+
+/// Whether the connection is encrypted.
+///
+/// ```nabi
+/// assert(postgres::Config { user: "app" }.tls == postgres::Tls::Verify);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tls {
+    /// TLS 1.3, with the server's certificate checked against the trusted
+    /// roots and its name against `host`. There is no way to encrypt
+    /// without checking: it would not stop anyone who can redirect the
+    /// connection.
+    Verify,
+    /// No encryption: everything but the password can be read and changed
+    /// on the way. For a server on the same machine.
+    Plaintext,
+}
+
+/// How to connect. Every field but `user` has a default.
+///
+/// ```nabi
+/// let c = postgres::Config { user: "app", database: "shop", tls: postgres::Tls::Plaintext };
+/// assert(c.host == "localhost" && c.port == 5432);
+/// ```
+#[derive(Clone)]
+pub struct Config {
+    pub host: str = "localhost";
+    pub port: u16 = 5432;
+    pub user: str;
+    /// Never printed: `Debug` hides it.
+    pub password: str = "";
+    /// `""`: the database named like the user.
+    pub database: str = "";
+    pub tls: Tls = Tls::Verify;
+    /// The certificates to trust, as PEM text; `""` for the system's.
+    pub root_certs: str = "";
+    /// Shown in `pg_stat_activity`.
+    pub application_name: str = "";
+    /// Longest wait for connecting and logging in.
+    pub connect_timeout: Duration = Duration::secs(10);
+    /// Longest wait for one statement; it is then cancelled on the server
+    /// and fails with `ErrorKind::Timeout`.
+    pub query_timeout: Duration | none = none;
+    /// Statements kept prepared on the connection. 0 for a pooler such as
+    /// PgBouncer in transaction mode.
+    pub statement_cache: usize = 256;
+    /// The largest message accepted from the server: one row, one value.
+    pub max_message: usize = 67108864;
+    /// Send the password itself when the server asks for it, over TLS
+    /// only. Needed for LDAP, PAM and cloud access tokens; else leave it
+    /// off, or a false server could ask for it.
+    pub allow_password_in_clear: bool = false;
+}
+
+impl Debug for Config {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let pw = if self.password.is_empty() { "none" } else { "hidden" };
+        try f.write_str(f"Config {{ host: {self.host:?}, port: {self.port}, user: {self.user:?}, password: {pw}, database: {self.database:?}, tls: {self.tls:?} }}");
+    }
+}
+
+impl Config {
+    /// Read `postgres://user:password@host:port/database?key=value`.
+    /// Characters with a meaning in URLs are percent-encoded. Keys:
+    /// `sslmode` (`verify-full`, the default, or `disable`),
+    /// `sslrootcert` (a PEM file), `application_name`,
+    /// `connect_timeout` and `query_timeout` (seconds),
+    /// `statement_cache`.
+    ///
+    /// ```nabi
+    /// let c = try! postgres::Config::parse("postgres://app@db.example/shop?connect_timeout=3");
+    /// assert(c.host == "db.example" && c.database == "shop" && c.connect_timeout == Duration::secs(3));
+    /// ```
+    pub fn parse(url: str) throws (PostgresError) -> Config {
+        // The URL may hold the password, so no message quotes it.
+        let rest = url.strip_prefix("postgres://") ?? url.strip_prefix("postgresql://") ?? {
+            throw misuse("a connection URL starts with `postgres://`: `postgres://user:password@host:5432/database`");
+        };
+        if rest.contains("#") { throw misuse("the connection URL holds a `#`: in a password, write it `%23`"); }
+        let (main, query) = rest.split_once("?") ?? (rest, "");
+        let (place, database) = main.split_once("/") ?? (main, "");
+        let (login, addr) = match place.rfind("@") {
+            i: usize => (place[0:i], place[i + 1:]),
+            none => ("", place),
+        };
+        if login.contains("@") { throw misuse("the connection URL holds more than one `@`: in a password, write it `%40`"); }
+        let (user, password) = login.split_once(":") ?? (login, "");
+        if user.is_empty() { throw misuse("the connection URL names no user: `postgres://user@host/database`"); }
+        let (host, port) = if addr.starts_with("[") {
+            let (h, p) = addr[1:].split_once("]") ?? { throw misuse("the connection URL's IPv6 address has no `]`"); };
+            (h, p)
+        } else {
+            match addr.find(":") {
+                i: usize => (addr[0:i], addr[i:]),
+                none => (addr, ""),
+            }
+        };
+        let c = Config { user: try decoded(user), password: try decoded(password), database: try decoded(database) };
+        if !host.is_empty() { c.host = try decoded(host); }
+        if !port.is_empty() {
+            c.port = try (port.strip_prefix(":") ?? "").parse::<u16>() catch _ {
+                throw misuse("the connection URL's port is not a number from 1 to 65535; a `:`, `/` or `@` in the password must be percent-encoded");
+            };
+        }
+        for pair in query.split("&") {
+            if pair.is_empty() { continue; }
+            let (k, v) = pair.split_once("=") ?? (pair, "");
+            try c.set(k, try decoded(v));
+        }
+        try c.check();
+        c
+    }
+
+    fn set(ref self, k: str, v: str) throws (PostgresError) {
+        match k {
+            "sslmode" => match v {
+                "disable" => self.tls = Tls::Plaintext,
+                "require" | "verify-ca" | "verify-full" => self.tls = Tls::Verify,
+                "allow" | "prefer" => throw misuse(f"`sslmode={v}` may fall back to no encryption without a word: write `sslmode=verify-full`, or `sslmode=disable` for a server on this machine"),
+                _ => throw misuse("`sslmode` is `verify-full` or `disable`"),
+            },
+            "sslrootcert" => {
+                self.root_certs = try std::fs::read_to_str(v) catch e { throw misuse(f"cannot read the `sslrootcert` file {v:?}: {e}"); };
+            },
+            "application_name" => self.application_name = v,
+            "connect_timeout" => self.connect_timeout = try seconds(k, v),
+            "query_timeout" => self.query_timeout = try seconds(k, v),
+            "statement_cache" => self.statement_cache = try v.parse::<usize>() catch _ { throw misuse("`statement_cache` is a number of statements"); },
+            _ => throw misuse(f"the connection URL's key {k:?} is not known: use sslmode, sslrootcert, application_name, connect_timeout, query_timeout or statement_cache"),
+        }
+    }
+
+    /// What the startup message cannot carry.
+    pub(pkg) fn check(self) throws (PostgresError) {
+        if self.user.is_empty() { throw misuse("`Config.user` is empty: name the role to log in as"); }
+        for (name, v) in [("host", self.host), ("user", self.user), ("password", self.password), ("database", self.database), ("application_name", self.application_name)] {
+            if v.contains("\0") { throw misuse(f"`Config.{name}` holds a NUL character"); }
+        }
+        if self.max_message < 1024 { throw misuse("`Config.max_message` is less than 1024 bytes"); }
+    }
+}
+
+fn decoded(s: str) throws (PostgresError) -> str {
+    let b = try percent::decode(s) catch _ { throw misuse("the connection URL holds a `%` that does not start an escape: write `%25` for the character itself"); };
+    try str::from_utf8(b) catch _ { throw misuse("the connection URL is not UTF-8 once decoded"); }
+}
+
+fn seconds(k: str, v: str) throws (PostgresError) -> Duration {
+    let n = try v.parse::<u32>() catch _ { throw misuse(f"`{k}` is a whole number of seconds"); };
+    if n == 0 { throw misuse(f"`{k}` must be at least 1"); }
+    Duration::secs(n as i64)
+}

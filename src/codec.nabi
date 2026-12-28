@@ -1,0 +1,348 @@
+//! Values as they travel: results in the binary form of their type,
+//! parameters as text (`bytea` in binary), which loses nothing and lets
+//! the server read them as the type it chose.
+
+use pkg::error::protocol;
+use pkg::numeric::from_wire;
+use pkg::value::wrong;
+use pkg::{ErrorKind, Interval, PostgresError, Value};
+use core::encoding::hex;
+use std::time::{Date, DateTime, Time};
+use uuid::Uuid;
+
+/// What a type's binary form is; `Other` types travel as text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(pkg) enum Type { Bool, Bytea, Int2, Int4, Int8, Oid, Text, Json, Jsonb, Float4, Float8, Numeric, Date, Time, Timestamp, TimestampTz, Interval, Uuid, Other }
+
+/// The type of `oid`, and whether it is an array of it.
+pub(pkg) fn type_of(oid: u32) -> (Type, bool) {
+    match oid {
+        16 => (Type::Bool, false),
+        17 => (Type::Bytea, false),
+        20 => (Type::Int8, false),
+        21 => (Type::Int2, false),
+        23 => (Type::Int4, false),
+        26 => (Type::Oid, false),
+        // "char", name, text, xml, bpchar, varchar
+        18 | 19 | 25 | 142 | 1042 | 1043 => (Type::Text, false),
+        114 => (Type::Json, false),
+        3802 => (Type::Jsonb, false),
+        700 => (Type::Float4, false),
+        701 => (Type::Float8, false),
+        1700 => (Type::Numeric, false),
+        1082 => (Type::Date, false),
+        1083 => (Type::Time, false),
+        1114 => (Type::Timestamp, false),
+        1184 => (Type::TimestampTz, false),
+        1186 => (Type::Interval, false),
+        2950 => (Type::Uuid, false),
+        1000 => (Type::Bool, true),
+        1001 => (Type::Bytea, true),
+        1016 => (Type::Int8, true),
+        1005 => (Type::Int2, true),
+        1007 => (Type::Int4, true),
+        1028 => (Type::Oid, true),
+        1002 | 1003 | 1009 | 143 | 1014 | 1015 => (Type::Text, true),
+        199 => (Type::Json, true),
+        3807 => (Type::Jsonb, true),
+        1021 => (Type::Float4, true),
+        1022 => (Type::Float8, true),
+        1231 => (Type::Numeric, true),
+        1182 => (Type::Date, true),
+        1183 => (Type::Time, true),
+        1115 => (Type::Timestamp, true),
+        1185 => (Type::TimestampTz, true),
+        1187 => (Type::Interval, true),
+        2951 => (Type::Uuid, true),
+        _ => (Type::Other, false),
+    }
+}
+
+/// The SQL name of `oid`, for messages.
+pub(pkg) fn type_name(oid: u32) -> str {
+    let (t, array) = type_of(oid);
+    let n = match t {
+        Type::Bool => "boolean",
+        Type::Bytea => "bytea",
+        Type::Int2 => "smallint",
+        Type::Int4 => "integer",
+        Type::Int8 => "bigint",
+        Type::Oid => "oid",
+        Type::Text => "text",
+        Type::Json => "json",
+        Type::Jsonb => "jsonb",
+        Type::Float4 => "real",
+        Type::Float8 => "double precision",
+        Type::Numeric => "numeric",
+        Type::Date => "date",
+        Type::Time => "time",
+        Type::Timestamp => "timestamp",
+        Type::TimestampTz => "timestamptz",
+        Type::Interval => "interval",
+        Type::Uuid => "uuid",
+        Type::Other => return f"type {oid}",
+    };
+    if array { n + "[]" } else { n }
+}
+
+/// 1 when a result of `oid` is asked for in binary, 0 for text.
+pub(pkg) fn format_of(oid: u32) -> u16 { if type_of(oid).0 == Type::Other { 0 } else { 1 } }
+
+/// Days from 1970-01-01 to 2000-01-01, where PostgreSQL counts from.
+const EPOCH: i64 = 10957;
+const DAY_US: i64 = 86400000000;
+
+pub(pkg) fn u16_at(b: Slice<u8>, i: usize) -> u16 { (b[i] as u16) << 8 | b[i + 1] as u16 }
+pub(pkg) fn u32_at(b: Slice<u8>, i: usize) -> u32 { (u16_at(b, i) as u32) << 16 | u16_at(b, i + 2) as u32 }
+pub(pkg) fn u64_at(b: Slice<u8>, i: usize) -> u64 { (u32_at(b, i) as u64) << 32 | u32_at(b, i + 4) as u64 }
+
+/// The result `b` of type `oid`, in the format `format_of` asked for.
+pub(pkg) fn decode(oid: u32, b: Slice<u8>) throws (PostgresError) -> Value {
+    let (t, is_array) = type_of(oid);
+    let v = if is_array { array(t, b) } else { scalar(t, b) };
+    v ?? { throw protocol(f"a malformed {type_name(oid)}"); }
+}
+
+fn utf8(b: Slice<u8>) -> str | none { try? str::from_utf8(b) }
+
+fn scalar(t: Type, b: Slice<u8>) -> Value | none {
+    let size = match t {
+        Type::Bool => 1usize,
+        Type::Int2 => 2,
+        Type::Int4 | Type::Oid | Type::Float4 | Type::Date => 4,
+        Type::Int8 | Type::Float8 | Type::Time | Type::Timestamp | Type::TimestampTz => 8,
+        Type::Interval | Type::Uuid => 16,
+        _ => b.len(),
+    };
+    if b.len() != size { return none; }
+    match t {
+        Type::Bool => if b[0] > 1 { none } else { Value::Bool(b[0] == 1) },
+        Type::Bytea => Value::Blob(b.to_list()),
+        Type::Int2 => Value::Integer(u16_at(b, 0) as i16 as i64),
+        Type::Int4 => Value::Integer(u32_at(b, 0) as i32 as i64),
+        Type::Int8 => Value::Integer(u64_at(b, 0) as i64),
+        Type::Oid => Value::Integer(u32_at(b, 0) as i64),
+        Type::Text | Type::Other => Value::Text(utf8(b)?),
+        Type::Json => Value::Json(utf8(b)?),
+        // A version byte, 1, then the text.
+        Type::Jsonb => if b.is_empty() || b[0] != 1 { none } else { Value::Json(utf8(b[1:])?) },
+        Type::Float4 => Value::Real(f32::from_bits(u32_at(b, 0)) as f64),
+        Type::Float8 => Value::Real(f64::from_bits(u64_at(b, 0))),
+        Type::Numeric => Value::Numeric(from_wire(b)?),
+        Type::Date => {
+            let n = u32_at(b, 0) as i32;
+            if let s: str = endless(n == i32::MAX, n == i32::MIN) { return Value::Text(s); }
+            Value::Date(Date::from_unix_days(n as i64 + EPOCH))
+        },
+        Type::Time => {
+            let us = u64_at(b, 0) as i64;
+            if us == DAY_US { return Value::Text("24:00:00"); }
+            if us < 0 || us > DAY_US { return none; }
+            Value::Time(Time::from_nanos_of_day(us * 1000))
+        },
+        Type::Timestamp | Type::TimestampTz => {
+            let us = u64_at(b, 0) as i64;
+            if let s: str = endless(us == i64::MAX, us == i64::MIN) { return Value::Text(s); }
+            let days = us.div_euclid(DAY_US);
+            let d = DateTime::of(Date::from_unix_days(days + EPOCH), Time::from_nanos_of_day(us.rem_euclid(DAY_US) * 1000));
+            if t == Type::Timestamp { Value::Timestamp(d) } else { Value::TimestampTz(d) }
+        },
+        Type::Interval => {
+            let i = Interval { micros: u64_at(b, 0) as i64, days: u32_at(b, 8) as i32, months: u32_at(b, 12) as i32 };
+            let max = i.months == i32::MAX && i.days == i32::MAX && i.micros == i64::MAX;
+            let min = i.months == i32::MIN && i.days == i32::MIN && i.micros == i64::MIN;
+            if let s: str = endless(max, min) { return Value::Text(s); }
+            Value::Interval(i)
+        },
+        Type::Uuid => Value::Uuid(Uuid::from_u64_pair(u64_at(b, 0), u64_at(b, 8))),
+    }
+}
+
+fn endless(max: bool, min: bool) -> str | none { if max { "infinity" } else if min { "-infinity" } else { none } }
+
+/// PostgreSQL's own limit.
+const MAX_DIMS: usize = 6;
+
+/// `dims`, a flag, the element type; a size and a lower bound for each
+/// dimension; then the elements, each a length (-1: NULL) and its bytes.
+/// Lower bounds are not kept.
+fn array(t: Type, b: Slice<u8>) -> Value | none {
+    if b.len() < 12 { return none; }
+    let dims = u32_at(b, 0) as usize;
+    if dims > MAX_DIMS || b.len() < 12 + dims * 8 || type_of(u32_at(b, 8)) != (t, false) { return none; }
+    if dims == 0 { return if b.len() == 12 { Value::Array([]) } else { none }; }
+    let sizes: List<usize> = List::new();
+    let total = 1usize;
+    for d in 0..dims {
+        let n = u32_at(b, 12 + d * 8) as usize;
+        sizes.push(n);
+        total = total.checked_mul(n)?;
+    }
+    let at = 12 + dims * 8;
+    // An element takes four bytes at least: no huge list for a small message.
+    if total == 0 || total > (b.len() - at) / 4 { return none; }
+    let xs: List<Value> = List::with_capacity(total);
+    for _ in 0..total {
+        if b.len() - at < 4 { return none; }
+        let n = u32_at(b, at);
+        at += 4;
+        if n == 0xffffffff {
+            xs.push(Value::Null);
+            continue;
+        }
+        if n as usize > b.len() - at { return none; }
+        xs.push(scalar(t, b[at:at + n as usize])?);
+        at += n as usize;
+    }
+    if at != b.len() { return none; }
+    // The innermost dimension varies fastest.
+    for d in (1..dims).rev() {
+        let rows: List<Value> = List::new();
+        for c in xs.chunks(sizes[d]) { rows.push(Value::Array(c.to_list())); }
+        xs = rows;
+    }
+    Value::Array(xs)
+}
+
+/// What to send for a parameter: its format and bytes, or NULL.
+pub(pkg) type Wire = (u16, List<u8>) | none;
+
+/// `v` for parameter `i` (from 1), which the statement takes as `oid`.
+/// A value that cannot be meant for it is an error here, before anything
+/// is sent. Messages never quote the value.
+pub(pkg) fn encode(v: Value, oid: u32, i: usize) throws (PostgresError) -> Wire {
+    if v.is_null() { return none; }
+    let (t, is_array) = type_of(oid);
+    if let help: str = misfit(v, t, is_array) {
+        let more = if help.is_empty() { "" } else { "; " + help };
+        throw wrong(f"parameter ${i} is {v.kind()}, but the statement takes {type_name(oid)} there{more}");
+    }
+    match v {
+        Value::Blob(b) => (1u16, b),
+        _ => {
+            let s = text(v);
+            if s.contains("\0") { throw PostgresError::new(ErrorKind::Data, f"parameter ${i} holds a NUL character, which PostgreSQL cannot store in text; send bytes to a bytea column"); }
+            (0u16, s.as_bytes().to_list())
+        },
+    }
+}
+
+/// Why `v` is not for a `t`, with what to write; `none` when it is.
+fn misfit(v: Value, t: Type, is_array: bool) -> str | none {
+    if is_array {
+        match v {
+            Value::Array(xs) => {
+                for x in xs {
+                    let inner = if x is Value::Array { misfit(x, t, true) } else if x.is_null() { none } else { misfit(x, t, false) };
+                    if inner != none { return f"an element is {x.kind()}"; }
+                }
+                return none;
+            },
+            Value::Text(_) => return none,
+            _ => return "pass a list: `[..].to_sql()`",
+        }
+    }
+    match v {
+        Value::Array(_) => return "",
+        Value::Blob(_) => return if t == Type::Bytea { none } else { "" },
+        // Text is read by the server, as a quoted literal would be.
+        Value::Text(_) => return if t == Type::Bytea { "pass its bytes: `s.as_bytes().to_list()`" } else { none },
+        _ => {},
+    }
+    let ok = match t {
+        Type::Bool => v is Value::Bool,
+        Type::Bytea => false,
+        Type::Int2 | Type::Int4 | Type::Int8 | Type::Oid => {
+            let (lo, hi) = match t {
+                Type::Int2 => (-32768i64, 32767i64),
+                Type::Int4 => (-2147483648i64, 2147483647i64),
+                Type::Oid => (0i64, 4294967295i64),
+                _ => (i64::MIN, i64::MAX),
+            };
+            match v {
+                Value::Integer(n) => if lo <= n <= hi { true } else { return "the number is out of its range"; },
+                Value::Real(_) | Value::Numeric(_) => return "convert it to a whole number first",
+                _ => false,
+            }
+        },
+        Type::Float4 | Type::Float8 => match v {
+            Value::Integer(_) | Value::Real(_) => true,
+            Value::Numeric(_) => return "it would be rounded; do so with `to_f64()`",
+            _ => false,
+        },
+        Type::Numeric => v is Value::Integer || v is Value::Real || v is Value::Numeric,
+        Type::Date => v is Value::Date,
+        Type::Time => v is Value::Time,
+        Type::Timestamp => {
+            if v is Value::TimestampTz { return "pass a `DateTime`"; }
+            v is Value::Timestamp
+        },
+        Type::TimestampTz => {
+            if v is Value::Timestamp { return "a `DateTime` has no time zone; pass a `SystemTime`"; }
+            v is Value::TimestampTz
+        },
+        Type::Interval => v is Value::Interval,
+        Type::Uuid => v is Value::Uuid,
+        Type::Json | Type::Jsonb => v is Value::Json,
+        Type::Text | Type::Other => true,
+    };
+    if ok { none } else { "" }
+}
+
+/// `v` as the server's input functions read it, whatever the session's
+/// settings are.
+pub(pkg) fn text(v: Value) -> str {
+    match v {
+        Value::Null => "NULL",
+        Value::Bool(b) => if b { "t" } else { "f" },
+        Value::Integer(n) => f"{n}",
+        Value::Real(x) => real(x),
+        Value::Numeric(n) => n.to_str(),
+        Value::Text(s) => s,
+        Value::Blob(b) => "\\x" + hex::encode(b),
+        Value::Date(d) => day(d) + era(d),
+        Value::Time(t) => clock(t),
+        Value::Timestamp(d) => f"{day(d.date())} {clock(d.time())}{era(d.date())}",
+        Value::TimestampTz(d) => f"{day(d.date())} {clock(d.time())}+00{era(d.date())}",
+        Value::Interval(i) => i.to_str(),
+        Value::Uuid(u) => u.to_str(),
+        Value::Json(s) => s,
+        Value::Array(xs) => {
+            let out = StrBuf::new();
+            out.push('{');
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                if x is Value::Array || x.is_null() {
+                    out.push_str(text(x));
+                    continue;
+                }
+                // Always quoted, so no element can be read as anything else.
+                out.push('"');
+                for c in text(x).chars() {
+                    if c == '"' || c == '\\' { out.push('\\'); }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+            out.push('}');
+            out.to_str()
+        },
+    }
+}
+
+fn real(x: f64) -> str {
+    if x.is_nan() { return "NaN"; }
+    if !x.is_finite() { return if x > 0.0 { "Infinity" } else { "-Infinity" }; }
+    f"{x:e}"
+}
+
+/// PostgreSQL has no year 0: the year before 1 is 1 BC.
+fn day(d: Date) -> str {
+    let y = if d.year() > 0 { d.year() } else { 1 - d.year() };
+    f"{y:04}-{d.month():02}-{d.day():02}"
+}
+
+fn era(d: Date) -> str { if d.year() > 0 { "" } else { " BC" } }
+
+/// To the microsecond, all PostgreSQL keeps.
+fn clock(t: Time) -> str { f"{t.hour():02}:{t.minute():02}:{t.second():02}.{t.nanosecond() / 1000:06}" }

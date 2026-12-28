@@ -1,0 +1,79 @@
+//! `Transaction`: a transaction or savepoint that rolls back unless it
+//! is committed.
+
+use pkg::connection::{limited, undo};
+use pkg::error::misuse;
+use pkg::session::simple;
+use pkg::wire::{Phase, Shared, closed, kill};
+use pkg::{Config, Connection, ErrorKind, PostgresError};
+
+/// An open transaction (`Connection::begin`) or savepoint
+/// (`Connection::savepoint`). Statements run on the connection as usual;
+/// `commit` keeps their changes, and a transaction dropped before it (an
+/// error that leaves the scope, say) rolls them back at once.
+///
+/// ```nabi norun
+/// async fn move_all(db: postgres::Connection) throws {
+///     let tx = try await db.begin();
+///     try await db.execute("INSERT INTO archive SELECT * FROM events");
+///     try await db.execute("DELETE FROM events");
+///     try await tx.commit();
+/// }
+/// ```
+pub struct Transaction {
+    l: Shared;
+    live: Atomic<bool>;
+    cfg: Config;
+    end: str;
+    undo: str;
+    open: Atomic<bool>;
+}
+
+impl Drop for Transaction {
+    fn drop(ref self) {
+        if !self.open.swap(false) || !self.live.load() || self.l.is_empty() { return; }
+        // In the middle of a statement there is no way to say it: closing
+        // the connection rolls back too.
+        if self.l[0].phase != Phase::Idle {
+            kill(self.l);
+            return;
+        }
+        if self.l[0].tx != b'I' { undo(self.l, self.undo); }
+        if self.undo == "ROLLBACK" { self.l[0].tx = b'I'; }
+    }
+}
+
+impl Transaction {
+    pub(pkg) async fn start(db: Connection, begin: str, end: str, undo: str) throws (PostgresError) -> Transaction {
+        _ = try await db.call(simple(db.l, begin));
+        Transaction { l: db.l, live: db.live, cfg: db.cfg, end: end, undo: undo, open: Atomic::new(true) }
+    }
+
+    /// Keep the changes. When a statement in the transaction failed, the
+    /// server can only roll back: then this throws.
+    pub async fn commit(self) throws (PostgresError) {
+        try self.check();
+        // Dropped half way, the connection is of no use: `Drop` closes it.
+        let tag = try await limited(self.l, self.cfg, simple(self.l, self.end)) catch e: PostgresError {
+            // A failed COMMIT has ended the transaction.
+            if self.end == "COMMIT" { self.open.store(false); }
+            throw e;
+        };
+        self.open.store(false);
+        if self.end == "COMMIT" && tag == "ROLLBACK" {
+            throw PostgresError::new(ErrorKind::Error, "nothing was committed: a statement in the transaction had failed, so the server rolled it back");
+        }
+    }
+
+    /// Undo the changes now. Dropping the transaction does the same.
+    pub async fn rollback(self) throws (PostgresError) {
+        try self.check();
+        self.open.store(false);
+        _ = try await limited(self.l, self.cfg, simple(self.l, self.undo));
+    }
+
+    fn check(self) throws (PostgresError) {
+        if !self.open.load() { throw misuse("the transaction is over: it was committed or rolled back"); }
+        if !self.live.load() || self.l.is_empty() { throw closed(); }
+    }
+}

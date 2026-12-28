@@ -1,0 +1,90 @@
+//! `Statement`: a statement the server has parsed.
+
+use pkg::codec::type_name;
+use pkg::connection::{limited, no_rows};
+use pkg::session::{Outcome, prepare, run, sync};
+use pkg::wire::{Prepared, Shared, begin, closed};
+use pkg::{Config, Connection, FromRow, Param, PostgresError, Row, Value};
+
+/// A statement the server has parsed on one connection. Run it any
+/// number of times; it takes its parameters with each run.
+///
+/// ```nabi norun
+/// async fn show(db: postgres::Connection) throws {
+///     let s = try await db.prepare("SELECT name FROM users WHERE id = $1");
+///     println(f"{s.parameter_types():?} {s.columns():?}");     // ["bigint"] ["name"]
+///     println(f"{try await s.query_value([7])}");
+/// }
+/// ```
+pub struct Statement {
+    l: Shared;
+    live: Atomic<bool>;
+    cfg: Config;
+    sql: str;
+    p: Prepared;
+}
+
+impl Statement {
+    pub(pkg) async fn prepare(db: Connection, sql: str) throws (PostgresError) -> Statement {
+        let p = try await db.call(parsed(db.l, sql, db.cfg.statement_cache));
+        Statement { l: db.l, live: db.live, cfg: db.cfg, sql: sql, p: p }
+    }
+
+    /// The SQL text it was prepared from.
+    pub fn sql(self) -> str { self.sql }
+
+    /// The names of the result columns; empty for a statement that gives
+    /// no rows.
+    pub fn columns(self) -> List<str> { self.p.cols.iter().map(|c| c.0).collect::<List<str>>() }
+
+    /// The SQL types of the result columns.
+    pub fn column_types(self) -> List<str> { self.p.cols.iter().map(|c| type_name(c.1)).collect::<List<str>>() }
+
+    /// The number of parameters.
+    pub fn parameter_count(self) -> usize { self.p.params.len() }
+
+    /// The SQL types of the parameters, `$1` first.
+    pub fn parameter_types(self) -> List<str> { self.p.params.iter().map(|o| type_name(o)).collect::<List<str>>() }
+
+    async fn outcome(self, ps: List<Param>, want: bool) throws (PostgresError) -> Outcome {
+        if !self.live.load() { throw closed(); }
+        try await limited(self.l, self.cfg, run(self.l, self.sql, ps, self.cfg.statement_cache, want))
+    }
+
+    /// Run it with `ps`: the number of rows it inserted, updated or
+    /// deleted.
+    #[discardable]
+    pub async fn execute(self, ps: List<Param> = []) throws (PostgresError) -> u64 { (try await self.outcome(ps, false)).count }
+
+    /// Run it with `ps`: every row.
+    pub async fn query(self, ps: List<Param> = []) throws (PostgresError) -> List<Row> { (try await self.outcome(ps, true)).rows }
+
+    /// Run it with `ps`: every row as a `T`.
+    pub async fn query_as<T: FromRow>(self, ps: List<Param> = []) throws (PostgresError) -> List<T> {
+        let out: List<T> = List::new();
+        for r in try await self.query(ps) { out.push(try r.to::<T>()); }
+        out
+    }
+
+    /// Run it with `ps`: the first row; an error when there is none.
+    pub async fn query_row(self, ps: List<Param> = []) throws (PostgresError) -> Row { try await self.query_opt(ps) ?? { throw no_rows(self.sql); } }
+
+    /// Run it with `ps`: the first row, or `none`.
+    pub async fn query_opt(self, ps: List<Param> = []) throws (PostgresError) -> Row | none { (try await self.query(ps)).first() }
+
+    /// Run it with `ps`: the first column of the first row; `Null` when
+    /// there is no row.
+    pub async fn query_value(self, ps: List<Param> = []) throws (PostgresError) -> Value {
+        match try await self.query_opt(ps) {
+            r: Row => try r.value(0),
+            none => Value::Null,
+        }
+    }
+}
+
+async fn parsed(l: Shared, sql: str, cap: usize) throws (PostgresError) -> Prepared {
+    try await begin(l);
+    let (p, open) = try await prepare(l, sql, cap);
+    if open { try await sync(l); } else { l[0].phase = pkg::wire::Phase::Idle; }
+    p
+}

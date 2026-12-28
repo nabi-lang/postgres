@@ -1,0 +1,19 @@
+// Tests. Without a server: numbers, values on the wire, SCRAM, URLs, and
+// a fake server that sends malformed bytes. With one (`live`, ignored by
+// default): set NABI_POSTGRES_URL, and NABI_POSTGRES_TLS_URL for TLS, and
+// run `nabi test --include-ignored`.
+
+mod codec;
+mod config;
+mod fake;
+mod live;
+mod numeric;
+mod scram;
+
+use pkg::PostgresError;
+
+/// The error of `f`; a panic when it throws none.
+pub fn err_of(f: fn() throws (PostgresError)) -> PostgresError {
+    try f() catch e: PostgresError { return e; };
+    panic("expected an error, got none");
+}

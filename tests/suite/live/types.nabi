@@ -1,0 +1,84 @@
+use sup::with;
+use pkg::{Connection, FromSql, Interval, Numeric, Param, ToSql, Value};
+use std::time::{Date, DateTime, SystemTime, Time};
+use uuid::Uuid;
+
+/// `v` comes back from the server as it went, and the server's own text
+/// for it is `shown`.
+async fn there_and_back<T: FromSql + PartialEq + Debug>(db: Connection, ty: str, p: Param, v: T, shown: str) throws {
+    let r = try await db.query_row(f"SELECT $1::{ty}, ($1::{ty})::text", [p]);
+    let got = try r.get::<T>(0);
+    assert(got == v, f"{ty}: {got:?} is not {v:?}");
+    assert_eq(try r.get::<str>(1), shown);
+}
+
+#[test]
+#[ignore]
+fn every_type() {
+    with(async |db: Connection| {
+        try await db.execute_batch("SET TimeZone = 'Asia/Seoul'; SET DateStyle = 'German'; SET IntervalStyle = 'postgres_verbose'");
+        try await db.execute_batch("SET DateStyle = 'ISO'");
+        try await there_and_back(db, "int2", -32768, -32768i16, "-32768");
+        try await there_and_back(db, "int4", 7, 7i32, "7");
+        try await there_and_back(db, "int8", i64::MIN, i64::MIN, "-9223372036854775808");
+        try await there_and_back(db, "oid", 4294967295, 4294967295u32, "4294967295");
+        try await there_and_back(db, "float4", 0.1, 0.1f32, "0.1");
+        try await there_and_back(db, "float8", 0.1, 0.1, "0.1");
+        try await there_and_back(db, "float8", 5e-324, 5e-324, "5e-324");
+        try await there_and_back(db, "float8", f64::INFINITY, f64::INFINITY, "Infinity");
+        try await there_and_back(db, "bool", true, true, "true");
+        try await there_and_back(db, "text", "h\u{e9}'; DROP TABLE x; --\n\\", "h\u{e9}'; DROP TABLE x; --\n\\", "h\u{e9}'; DROP TABLE x; --\n\\");
+        try await there_and_back(db, "varchar", "", "", "");
+        try await there_and_back(db, "bytea", [0u8, 255, 92, 39], [0u8, 255, 92, 39], "\\x00ff5c27");
+        try await there_and_back(db, "date", try Date::new(2026, 12, 28), try Date::new(2026, 12, 28), "2026-12-28");
+        try await there_and_back(db, "date", try Date::new(-44, 3, 15), try Date::new(-44, 3, 15), "0045-03-15 BC");
+        let t = try (try Time::new(1, 2, 3)).with_nanosecond(4000);
+        try await there_and_back(db, "time", t, t, "01:02:03.000004");
+        let d = try DateTime::new(1999, 12, 31, 23, 59, 59);
+        try await there_and_back(db, "timestamp", d, d, "1999-12-31 23:59:59");
+        let s = SystemTime::from_unix(0, 1000);
+        try await there_and_back(db, "timestamptz", s, s, "1970-01-01 09:00:00.000001+09");
+        let i = Interval { months: 14, days: -3, micros: -4005006 };
+        try await there_and_back(db, "interval", i, i, "@ 1 year 2 mons -3 days -4.005006 secs");
+        let u = Uuid::v4();
+        try await there_and_back(db, "uuid", u, u, u.to_str());
+        for x in ["0", "-0.05", "19.90", "100000000", "12345678901234567890.123456789012345678901234567890", "0.00000000000000000001", "NaN", "Infinity"] {
+            let n = try Numeric::parse(x);
+            try await there_and_back(db, "numeric", n, n, x);
+        }
+        let j = try json::parse("{\"a\": [1, 2.5, null], \"b\": \"\u{e9}\"}");
+        try await there_and_back(db, "jsonb", j, j, "{\"a\": [1, 2.5, null], \"b\": \"\u{e9}\"}");
+        try await there_and_back(db, "json", j, j, "{\"a\":[1,2.5,null],\"b\":\"\u{e9}\"}");
+        try await there_and_back(db, "int4[]", [1, 2].to_sql(), [1, 2], "{1,2}");
+        let names: List<str | none> = ["a,b", "\"q\"\\", "", "NULL", none];
+        try await there_and_back(db, "text[]", names.to_sql(), names, "{\"a,b\",\"\\\"q\\\"\\\\\",\"\",\"NULL\",NULL}");
+        try await there_and_back(db, "int8[]", [[1, 2], [3, 4]].to_sql(), [[1, 2], [3, 4]], "{{1,2},{3,4}}");
+        try await there_and_back(db, "numeric[]", [try Numeric::parse("1.10")].to_sql(), [try Numeric::parse("1.10")], "{1.10}");
+        try await there_and_back(db, "bytea[]", [[1u8], [255u8]].to_sql(), [[1u8], [255u8]], "{\"\\\\x01\",\"\\\\xff\"}");
+        let none_at_all: List<i64> = [];
+        try await there_and_back(db, "int8[]", none_at_all.to_sql(), none_at_all, "{}");
+        let nothing: str | none = none;
+        let r = try await db.query_row("SELECT $1::text", [none]);
+        assert(try r.get::<str | none>(0) == nothing);
+    });
+}
+
+#[test]
+#[ignore]
+fn what_std_cannot_hold() {
+    with(async |db: Connection| {
+        let r = try await db.query_row("SELECT 'infinity'::timestamptz, '-infinity'::date, '24:00'::time, '4000-01-01 00:00+00'::timestamptz, '[1,5)'::int4range, '10.0.0.1/8'::inet, sum(x) FROM generate_series(1, 3) AS x");
+        assert(r.values()[0:3].to_list() == [Value::Text("infinity"), Value::Text("-infinity"), Value::Text("24:00:00")]);
+        assert(r.values()[3] == Value::TimestampTz(try DateTime::new(4000, 1, 1, 0, 0, 0)));
+        assert(try r.get::<str>(4) == "[1,5)" && try r.get::<str>(5) == "10.0.0.1/8" && try r.get::<i64>(6) == 6);
+        try await db.execute_batch("CREATE TEMP TABLE m(id int); DROP TYPE IF EXISTS pg_temp.mood; CREATE TYPE pg_temp.mood AS ENUM ('sad', 'ok')");
+        let r = try await db.query_row("SELECT $1::pg_temp.mood, ARRAY['ok']::pg_temp.mood[]::text[]", ["ok"]);
+        assert(try r.get::<str>(0) == "ok" && try r.get::<List<str>>(1) == ["ok"]);
+        // Every numeric the server can send.
+        let big = "9".repeat(2000) + "." + "1".repeat(1500);
+        assert(try (try await db.query_row("SELECT $1::numeric", [big])).get::<Numeric>(0) == try Numeric::parse(big));
+        for r in try await db.query("SELECT x::text AS t, x FROM (SELECT (random() * 10 ^ (n % 40 - 20))::numeric * (n % 3 - 1) AS x FROM generate_series(1, 500) AS n) AS q") {
+            assert_eq(try r.get::<Numeric>("x").to_str(), try r.get::<str>("t"));
+        }
+    });
+}

@@ -1,0 +1,179 @@
+//! `PostgresError`: what went wrong, with the server's SQLSTATE when the
+//! server said so.
+
+/// The class of an error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The server refused the SQL: a syntax error, an unknown table, a
+    /// wrong type (SQLSTATE 42, and any class not named below).
+    Error,
+    /// The role may not do this.
+    Perm,
+    /// A constraint was violated: unique, not null, check, foreign key
+    /// (SQLSTATE 23).
+    Constraint,
+    /// The server could not use a value: out of range, division by zero,
+    /// text that is not a number (SQLSTATE 22).
+    Data,
+    /// Another transaction got in the way: a serialization failure or a
+    /// deadlock (SQLSTATE 40). Run the whole transaction again.
+    Conflict,
+    /// A lock was not free (SQLSTATE 55P03).
+    Locked,
+    /// The query was cancelled.
+    Interrupt,
+    /// A time limit passed.
+    Timeout,
+    /// The login failed.
+    Auth,
+    /// A secure connection could not be made.
+    Tls,
+    /// The network failed, or the server closed the connection.
+    Io,
+    /// The peer does not speak the protocol, or passed a size limit.
+    Protocol,
+    /// A value does not have the type asked for.
+    Mismatch,
+    /// A column or parameter that is not there, or a number out of range.
+    Range,
+    /// The API was used wrongly, e.g. on a closed connection.
+    Misuse,
+}
+
+/// A failed call. Its text and `Debug` form hold the message and the
+/// place, and never the SQL, the parameters or the server's detail, which
+/// can hold what must not reach a log; `sql()` and `detail()` give those.
+///
+/// ```nabi
+/// try postgres::Config::parse("postgres://localhost:port/app") catch e {
+///     assert(e.kind() == postgres::ErrorKind::Misuse && e.code() == "");
+/// };
+/// ```
+#[derive(Clone)]
+pub struct PostgresError {
+    pub(pkg) kind: ErrorKind;
+    pub(pkg) msg: str;
+    pub(pkg) code: str = "";
+    pub(pkg) detail: str = "";
+    pub(pkg) hint: str = "";
+    pub(pkg) constraint: str = "";
+    pub(pkg) table: str = "";
+    pub(pkg) column: str = "";
+    pub(pkg) sql: str = "";
+    /// 1-based, in characters, as the server counts; 0 for none.
+    pub(pkg) at: usize = 0;
+    /// The connection is of no more use.
+    pub(pkg) fatal: bool = false;
+    /// The statement the server had prepared is gone or out of date.
+    pub(pkg) stale: bool = false;
+}
+
+impl PostgresError {
+    pub(pkg) fn new(kind: ErrorKind, msg: str) -> PostgresError { PostgresError { kind: kind, msg: msg } }
+
+    pub(pkg) fn with_sql(self, sql: str) -> PostgresError {
+        self.sql = sql;
+        self
+    }
+
+    /// The class of the error.
+    pub fn kind(self) -> ErrorKind { self.kind }
+
+    /// The server's SQLSTATE (`23505` for a unique violation); `""` when
+    /// the error did not come from the server.
+    pub fn code(self) -> str { self.code }
+
+    /// What went wrong. The server's messages can quote a value it could
+    /// not read.
+    pub fn message(self) -> str { self.msg }
+
+    /// The server's detail, which often holds row data
+    /// (`Key (email)=(..) already exists.`); `""` for none.
+    pub fn detail(self) -> str { self.detail }
+
+    /// The server's advice; `""` for none.
+    pub fn hint(self) -> str { self.hint }
+
+    /// The constraint that was violated; `""` for none.
+    pub fn constraint(self) -> str { self.constraint }
+
+    /// The table the error is about; `""` when the server did not say.
+    pub fn table(self) -> str { self.table }
+
+    /// The column the error is about; `""` when the server did not say.
+    pub fn column(self) -> str { self.column }
+
+    /// The SQL that failed; `""` when the error is not about a statement.
+    pub fn sql(self) -> str { self.sql }
+
+    /// The byte offset in `sql()` the error points at, when known.
+    pub fn offset(self) -> usize | none {
+        if self.at == 0 || self.sql.is_empty() { return none; }
+        let n = 1usize;
+        for (i, _) in self.sql.char_indices() {
+            if n == self.at { return i; }
+            n += 1;
+        }
+        self.sql.len()
+    }
+
+    /// Whether a unique constraint was violated: the row is already there.
+    pub fn is_unique_violation(self) -> bool { self.code == "23505" }
+
+    /// Whether the same transaction, run again, may well succeed.
+    pub fn is_retryable(self) -> bool { self.kind == ErrorKind::Conflict }
+}
+
+impl Display for PostgresError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = self.msg;
+        if let o: usize = self.offset() {
+            let (line, col) = place(self.sql, o);
+            s += f" at {line}:{col}";
+        }
+        if !self.code.is_empty() { s += f" (SQLSTATE {self.code})"; }
+        if !self.hint.is_empty() { s += f"; {self.hint}"; }
+        try f.write_str(s)
+    }
+}
+
+impl Debug for PostgresError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"PostgresError({self.kind:?}, {self})") }
+}
+
+impl Error for PostgresError {}
+
+/// 1-based line and column (in characters) of byte `o` in `s`.
+fn place(s: str, o: usize) -> (usize, usize) {
+    let head = s[0:o];
+    match head.rfind("\n") {
+        i: usize => (head.count("\n") + 1, head[i + 1:].char_count() + 1),
+        none => (1usize, head.char_count() + 1),
+    }
+}
+
+/// The class of a SQLSTATE.
+pub(pkg) fn kind_of(code: str) -> ErrorKind {
+    match code {
+        "42501" => return ErrorKind::Perm,
+        "55P03" => return ErrorKind::Locked,
+        "57014" => return ErrorKind::Interrupt,
+        "57P01" | "57P02" | "57P03" | "57P05" => return ErrorKind::Io,
+        _ => {},
+    }
+    match code.get(0..2) ?? "" {
+        "08" => ErrorKind::Io,
+        "22" => ErrorKind::Data,
+        "23" => ErrorKind::Constraint,
+        "28" => ErrorKind::Auth,
+        "40" => ErrorKind::Conflict,
+        _ => ErrorKind::Error,
+    }
+}
+
+pub(pkg) fn protocol(msg: str) -> PostgresError {
+    PostgresError { kind: ErrorKind::Protocol, msg: f"the server broke the protocol: {msg}", fatal: true }
+}
+
+pub(pkg) fn misuse(msg: str) -> PostgresError { PostgresError::new(ErrorKind::Misuse, msg) }
