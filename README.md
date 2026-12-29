@@ -30,17 +30,12 @@ Needs Nabi 0.2.17 or later, and a server that stores its passwords with
 `scram-sha-256`, the default since PostgreSQL 14. It is tested with
 PostgreSQL 14 and 18.
 
-**PostgreSQL 17 and older need one setting for TLS.** Nabi's TLS exchanges
-keys on X25519, and those versions take only P-256 unless told otherwise.
-Put this in `postgresql.conf` and reload the server; from version 18 on it
-works as installed:
-
-```ini
-ssl_ecdh_curve = 'X25519'
-```
-
-Where you cannot change that setting, as with some hosted databases, this
-version cannot connect with TLS.
+> [!IMPORTANT]
+> TLS needs PostgreSQL 18 or later for now. Older servers exchange keys on
+> NIST curves such as P-256 only, and Nabi's TLS on X25519 only, so they
+> have none in common, and no setting of the server changes that. Without
+> TLS (`sslmode=disable`, for a server on the same machine or a network you
+> trust) PostgreSQL 14 and later work.
 
 ## Usage
 
