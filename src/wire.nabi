@@ -160,7 +160,14 @@ pub(pkg) async fn dial(l: Shared, c: Config) throws (PostgresError) {
     l[0].sock = Socket::Closed;
     let Socket::Tcp(s) = sock else { throw gone(); };
     l[0].sock = Socket::Tls(try await tls::Client::with_config_async(s, host, cfg) catch e: tls::TlsError {
-        throw PostgresError { kind: ErrorKind::Tls, msg: f"no secure connection to {target}: {e.message()}", fatal: true };
+        // handshake_failure. Up to version 17 the server takes key exchange
+        // on P-256 only, unless told otherwise; ours is on X25519.
+        let why = if e.kind() == tls::TlsErrorKind::PeerAlert && e.alert() == 40u8 {
+            "the server refused the TLS handshake; PostgreSQL 17 and older need `ssl_ecdh_curve = 'X25519'` in postgresql.conf"
+        } else {
+            e.message()
+        };
+        throw PostgresError { kind: ErrorKind::Tls, msg: f"no secure connection to {target}: {why}", fatal: true };
     });
 }
 

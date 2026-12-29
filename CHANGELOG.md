@@ -23,3 +23,5 @@ First release.
 - `PostgresError` with SQLSTATE, `ErrorKind`, constraint, and the
   `line:col` of the failing token.
 - Needs Nabi 0.2.17 or later.
+- TLS to PostgreSQL 17 and older needs `ssl_ecdh_curve = 'X25519'` on the
+  server.

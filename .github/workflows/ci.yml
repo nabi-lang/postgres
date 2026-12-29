@@ -28,7 +28,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [14, 18]
+        include:
+          # up to 17 the server takes P-256 only, unless told otherwise
+          - version: 14
+            curve: -c ssl_ecdh_curve=X25519
+          - version: 18
+            curve: ""
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -43,6 +48,7 @@ jobs:
       - name: Start PostgreSQL with TLS
         env:
           VERSION: ${{ matrix.version }}
+          CURVE: ${{ matrix.curve }}
         run: |
           set -eu
           d=$RUNNER_TEMP/pg
@@ -60,7 +66,7 @@ jobs:
           sudo chmod 600 server.key
           POSTGRES_PASSWORD=$pw docker run -d --name pg -p 127.0.0.1:5432:5432 -v "$d:/tls:ro" \
             -e POSTGRES_PASSWORD -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-            "postgres:$VERSION" -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key
+            "postgres:$VERSION" -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key $CURVE
           for _ in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
           echo "NABI_POSTGRES_URL=postgres://postgres:$pw@127.0.0.1/postgres?sslmode=disable" >> "$GITHUB_ENV"
           echo "NABI_POSTGRES_TLS_URL=postgres://postgres:$pw@localhost/postgres?sslrootcert=$d/ca.pem" >> "$GITHUB_ENV"
