@@ -26,7 +26,7 @@ package, awaited.
 nabi add postgres
 ```
 
-Needs Nabi 0.2 or later, and a server that stores its passwords with
+Needs Nabi 0.2.17 or later, and a server that stores its passwords with
 `scram-sha-256`, the default since PostgreSQL 14. It is tested with
 PostgreSQL 18.
 

@@ -2,7 +2,7 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-30)
 
 First release.
 
@@ -22,4 +22,4 @@ First release.
   `cancel_token`, `query_timeout`, `connect_timeout`.
 - `PostgresError` with SQLSTATE, `ErrorKind`, constraint, and the
   `line:col` of the failing token.
-- Needs Nabi 0.2 or later.
+- Needs Nabi 0.2.17 or later.

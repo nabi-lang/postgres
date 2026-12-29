@@ -4,10 +4,10 @@ Lock {
     packages: [
         Locked {
             name: "json",
-            version: "0.2.0",
+            version: "0.2.2",
             source: Dep::registry("https://github.com/nabi-lang/packages-index"),
-            commit: "d2b2250788ec21be785ec17720cb1a92e502ae8b",
-            tree: "fc859199706e4e99d7cb89623a9a34def939251c",
+            commit: "018d08b28f708f12f6b26346405426405d731aeb",
+            tree: "7b0e21b998e36e7f1baf2714a7501ce683d2712d",
         },
         Locked {
             name: "uuid",

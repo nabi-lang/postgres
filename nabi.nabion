@@ -1,7 +1,7 @@
 Package {
     name: "postgres",
     version: "0.1.0",
-    nabi_version: "0.2.0",
+    nabi_version: "0.2.17",
     toolchain: "0.2",
     description: "PostgreSQL client in pure Nabi: TLS, SCRAM, bound parameters, typed rows, prepared statements, transactions, a pool, COPY and LISTEN/NOTIFY",
     license: "MIT OR Apache-2.0",
