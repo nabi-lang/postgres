@@ -80,21 +80,21 @@ parameter $1 is timestamp, but the statement takes timestamptz there; a `DateTim
 column `body` (2): expected str, found null; read it as `str | none`
 ```
 
-| SQL | reads as |
-|---|---|
-| `smallint`, `integer`, `bigint`, `oid` | any integer type it fits |
-| `real`, `double precision` | `f64`, `f32` |
-| `numeric` | `postgres::Numeric`, or an integer type when it is whole; never `f64` |
-| `boolean` | `bool` |
-| `text`, `varchar`, enums, ranges, network addresses, .. | `str` |
-| `bytea` | `List<u8>` |
-| `date`, `time`, `timestamp` | `std::time::Date`, `Time`, `DateTime` |
-| `timestamptz` | `std::time::SystemTime` |
-| `interval` | `postgres::Interval` |
-| `uuid` | `uuid::Uuid` |
-| `json`, `jsonb` | `json::Value`, or `str` for the exact text |
-| arrays | `List<T>`, `List<T \| none>`, `List<List<T>>` |
-| anything that may be NULL | `T \| none` |
+| SQL                                                     | reads as                                                              |
+| ------------------------------------------------------- | --------------------------------------------------------------------- |
+| `smallint`, `integer`, `bigint`, `oid`                  | any integer type it fits                                              |
+| `real`, `double precision`                              | `f64`, `f32`                                                          |
+| `numeric`                                               | `postgres::Numeric`, or an integer type when it is whole; never `f64` |
+| `boolean`                                               | `bool`                                                                |
+| `text`, `varchar`, enums, ranges, network addresses, .. | `str`                                                                 |
+| `bytea`                                                 | `List<u8>`                                                            |
+| `date`, `time`, `timestamp`                             | `std::time::Date`, `Time`, `DateTime`                                 |
+| `timestamptz`                                           | `std::time::SystemTime`                                               |
+| `interval`                                              | `postgres::Interval`                                                  |
+| `uuid`                                                  | `uuid::Uuid`                                                          |
+| `json`, `jsonb`                                         | `json::Value`, or `str` for the exact text                            |
+| arrays                                                  | `List<T>`, `List<T \| none>`, `List<List<T>>`                         |
+| anything that may be NULL                               | `T \| none`                                                           |
 
 ## Security
 
