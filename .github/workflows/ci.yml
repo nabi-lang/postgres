@@ -65,10 +65,7 @@ jobs:
           echo "NABI_POSTGRES_URL=postgres://postgres:$pw@127.0.0.1/postgres?sslmode=disable" >> "$GITHUB_ENV"
           echo "NABI_POSTGRES_TLS_URL=postgres://postgres:$pw@localhost/postgres?sslrootcert=$d/ca.pem" >> "$GITHUB_ENV"
       - name: Run nabi test with the server
-        env:
-          # TLS needs version 18 or later (README)
-          SKIP: ${{ matrix.version < 18 && '--skip=live::tls' || '' }}
-        run: nabi test --include-ignored $SKIP
+        run: nabi test --include-ignored
 
   # The one required check (rulesets/main.json): passes when every job
   # passed or was skipped.

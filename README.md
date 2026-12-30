@@ -26,16 +26,9 @@ package, awaited.
 nabi add postgres
 ```
 
-Needs Nabi 0.2.17 or later, and a server that stores its passwords with
+Needs Nabi 0.2.19 or later, and a server that stores its passwords with
 `scram-sha-256`, the default since PostgreSQL 14. It is tested with
-PostgreSQL 14 and 18.
-
-> [!IMPORTANT]
-> TLS needs PostgreSQL 18 or later for now. Older servers exchange keys on
-> NIST curves such as P-256 only, and Nabi's TLS on X25519 only, so they
-> have none in common, and no setting of the server changes that. Without
-> TLS (`sslmode=disable`, for a server on the same machine or a network you
-> trust) PostgreSQL 14 and later work.
+PostgreSQL 14 and 18, with and without TLS.
 
 ## Usage
 
