@@ -160,14 +160,7 @@ pub(pkg) async fn dial(l: Shared, c: Config) throws (PostgresError) {
     l[0].sock = Socket::Closed;
     let Socket::Tcp(s) = sock else { throw gone(); };
     l[0].sock = Socket::Tls(try await tls::Client::with_config_async(s, host, cfg) catch e: tls::TlsError {
-        // handshake_failure. Up to version 17 the server exchanges keys on
-        // NIST curves only, Nabi's TLS on X25519 only.
-        let why = if e.kind() == tls::TlsErrorKind::PeerAlert && e.alert() == 40u8 {
-            "the server refused the TLS handshake; TLS needs PostgreSQL 18 or later, since older servers and Nabi share no key exchange"
-        } else {
-            e.message()
-        };
-        throw PostgresError { kind: ErrorKind::Tls, msg: f"no secure connection to {target}: {why}", fatal: true };
+        throw PostgresError { kind: ErrorKind::Tls, msg: f"no secure connection to {target}: {e.message()}", fatal: true };
     });
 }
 

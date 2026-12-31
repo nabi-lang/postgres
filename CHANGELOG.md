@@ -2,7 +2,7 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
-## 0.1.0 (2026-12-30)
+## 0.1.0 (2026-12-31)
 
 First release.
 
@@ -22,6 +22,4 @@ First release.
   `cancel_token`, `query_timeout`, `connect_timeout`.
 - `PostgresError` with SQLSTATE, `ErrorKind`, constraint, and the
   `line:col` of the failing token.
-- Needs Nabi 0.2.17 or later.
-- TLS needs PostgreSQL 18 or later: older servers share no key exchange
-  with Nabi's TLS.
+- Needs Nabi 0.2.19 or later.
